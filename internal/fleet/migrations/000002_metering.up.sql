@@ -1,0 +1,60 @@
+CREATE TABLE inference_requests (
+    tenant VARCHAR(63) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    actor VARCHAR(63) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    dedupe_key VARCHAR(96) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    input_digest CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    model VARCHAR(63) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    requested_version VARCHAR(63) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    context_tokens INT UNSIGNED NOT NULL,
+    max_tokens INT UNSIGNED NOT NULL,
+    streaming BOOLEAN NOT NULL,
+    state ENUM('queued','bound','completed','cancelled','partial','failed') NOT NULL,
+    deadline DATETIME(6) NOT NULL,
+    route_revision BIGINT UNSIGNED,
+    instance CHAR(32) CHARACTER SET ascii COLLATE ascii_bin,
+    pack CHAR(64) CHARACTER SET ascii COLLATE ascii_bin,
+    node VARCHAR(63) CHARACTER SET ascii COLLATE ascii_bin,
+    node_epoch BIGINT UNSIGNED,
+    reserved_kv BIGINT UNSIGNED NOT NULL DEFAULT 0,
+    first_token_ms BIGINT UNSIGNED,
+    generated_tokens BIGINT UNSIGNED,
+    prompt_tokens BIGINT UNSIGNED,
+    output_bytes BIGINT UNSIGNED,
+    error_kind VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin,
+    enqueued_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    bound_at DATETIME(6),
+    ended_at DATETIME(6),
+    PRIMARY KEY (tenant,id),
+    UNIQUE KEY event_identity (tenant,actor,dedupe_key),
+    KEY admission (tenant,state,enqueued_at),
+    KEY expiry (state,deadline,tenant),
+    KEY model_requests (tenant,model,enqueued_at),
+    FOREIGN KEY (tenant,instance) REFERENCES instances(tenant,id),
+    FOREIGN KEY (tenant,pack) REFERENCES packs(tenant,digest),
+    FOREIGN KEY (tenant,node) REFERENCES nodes(tenant,id)
+) ENGINE=InnoDB;
+
+CREATE TABLE device_samples (
+    tenant VARCHAR(63) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    node VARCHAR(63) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    window_start DATETIME(6) NOT NULL,
+    epoch BIGINT UNSIGNED NOT NULL,
+    disk_free BIGINT UNSIGNED NOT NULL,
+    usage_ppm INT UNSIGNED,
+    PRIMARY KEY (tenant,node,window_start),
+    FOREIGN KEY (tenant,node) REFERENCES nodes(tenant,id)
+) ENGINE=InnoDB;
+
+CREATE TABLE benchmark_runs (
+    tenant VARCHAR(63) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    id CHAR(32) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    pack CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    node VARCHAR(63) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    fixture_digest CHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    result JSON NOT NULL,
+    created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    PRIMARY KEY (tenant,id),
+    FOREIGN KEY (tenant,pack) REFERENCES packs(tenant,digest),
+    FOREIGN KEY (tenant,node) REFERENCES nodes(tenant,id)
+) ENGINE=InnoDB;

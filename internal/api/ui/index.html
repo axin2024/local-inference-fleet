@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Local Inference Fleet · 推理集群</title>
+  <link rel="stylesheet" href="/fleet.css">
+  <script defer src="/fleet.js"></script>
+</head>
+<body>
+  <aside>
+    <a class="brand" href="/">Local Inference Fleet<small>模型推理控制台</small></a>
+    <nav aria-label="模块">
+      <button type="button" data-tab="overview" aria-current="page">集群</button>
+      <button type="button" data-tab="release">发布</button>
+      <button type="button" data-tab="inference">推理</button>
+      <button type="button" data-tab="operations">计量</button>
+    </nav>
+    <span id="scope" class="scope">未连接</span>
+  </aside>
+  <main>
+    <header>
+      <div><h1 id="title">模型推理控制台</h1><p id="subtitle">用集群凭据连接，以查看模型、部署和实例状态。</p></div>
+      <form id="connect" class="row"><input id="credential" aria-label="访问凭据" type="password" autocomplete="off" required placeholder="访问凭据"><button>连接</button></form>
+    </header>
+    <p id="notice" role="status" hidden></p>
+    <section id="overview" class="tab" hidden>
+      <div class="summary">
+        <div><strong id="online">—</strong><span>在线节点</span></div>
+        <div><strong id="ready">—</strong><span>就绪实例</span></div>
+        <div><strong id="slots">—</strong><span>空闲槽位</span></div>
+        <div><strong id="versions">—</strong><span>模型包</span></div>
+      </div>
+      <article><div class="heading"><h2>节点和算力</h2><button id="reload" type="button" class="secondary">刷新</button></div><div class="scroll" id="nodes"></div></article>
+      <article><h2>实例与部署状态</h2><div class="scroll" id="instances"></div></article>
+    </section>
+    <section id="release" class="tab" hidden>
+      <div class="split">
+        <article><h2>模型包版本</h2><div id="packs" class="stack"></div></article>
+        <article><h2>部署模型</h2><form id="deploy" class="stack">
+          <label>节点<select id="deploy-node" required></select></label>
+          <label>模型包<select id="deploy-pack" required></select></label>
+          <label class="inline"><input type="checkbox" id="allow-cpu">允许 CPU 执行</label>
+          <label>上次部署 ID（失败重试时填入）<input id="retry-of"></label>
+          <button>创建部署</button>
+        </form></article>
+      </div>
+      <article><h2>灰度与回滚</h2>
+        <form id="route" class="stack">
+          <div class="row"><label>模型<input id="route-model" required></label><label>当前修订<input id="route-revision" type="number" min="0" value="0" required></label><button id="route-detail" type="button" class="secondary">查看当前路由</button></div>
+          <label>流量分配，每行填写摘要与比例<textarea id="weights" rows="4" placeholder="摘要 100"></textarea></label>
+          <label>历史修订（回滚时设置）<input id="rollback" type="number" min="1"></label>
+          <button>发布新修订</button>
+        </form>
+        <pre id="route-output" hidden></pre>
+      </article>
+    </section>
+    <section id="inference" class="tab" hidden>
+      <div class="split">
+        <article><h2>发送请求</h2><form id="prompt-form" class="stack">
+          <div class="row"><label>模型<input id="infer-model" required></label><label>固定版本<input id="infer-version"></label></div>
+          <label>输入<textarea id="prompt" rows="6" required></textarea></label>
+          <div class="row"><label>生成上限<input id="max-tokens" type="number" min="1" max="8192" value="128" required></label>
+          <label class="inline"><input type="checkbox" id="stream" checked>流式</label></div>
+          <div class="row"><button>运行</button><button type="button" id="cancel" class="secondary" disabled>停止接收</button></div>
+        </form></article>
+        <article><h2>返回内容</h2><p id="result-meta" class="muted"></p><pre id="result"></pre></article>
+      </div>
+    </section>
+    <section id="operations" class="tab" hidden>
+      <article><div class="heading"><h2>请求时间线</h2><button id="refresh-metrics" type="button" class="secondary">刷新</button></div><div class="scroll" id="requests"></div></article>
+      <div class="split"><article><h2>节点采样</h2><div class="scroll" id="hardware"></div></article>
+      <article><h2>已记录的基准</h2><div id="benchmarks" class="stack"></div></article></div>
+    </section>
+  </main>
+</body>
+</html>

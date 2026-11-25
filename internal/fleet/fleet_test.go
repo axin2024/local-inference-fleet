@@ -1,0 +1,190 @@
+package fleet
+
+import (
+	"context"
+	"errors"
+	"github.com/axin2024/local-inference-fleet/internal/warehouse"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func TestMySQLDeploymentAndAdmission(t *testing.T) {
+	dsn := os.Getenv("FLEET_TEST_DSN")
+	if dsn == "" {
+		t.Skip("FLEET_TEST_DSN needs an isolated empty MySQL 8.4 schema")
+	}
+	ctx, stop := context.WithTimeout(context.Background(), time.Minute)
+	defer stop()
+	must(t, Migrate(dsn, 1))
+	s, err := Open(ctx, dsn)
+	must(t, err)
+	defer s.Close()
+	grant, err := s.Provision(ctx, Identity{Tenant: "plant", Actor: "admin", Role: "admin"}, time.Hour)
+	must(t, err)
+	must(t, Migrate(dsn, 0))
+	must(t, s.Ready(ctx))
+	admin, err := s.Identify(ctx, grant.Token)
+	must(t, err)
+	app := Identity{Tenant: "plant", Actor: "backend", Role: "application"}
+	node := Identity{Tenant: "plant", Actor: "worker-a", Role: "node"}
+	session := strings.Repeat("a", 32)
+	newSession := strings.Repeat("b", 32)
+	h := Hardware{Engine: "llama-test", Device: "Synthetic CPU", RAM: 1 << 30, Disk: 5 << 30}
+	registered, err := s.ConfigureNode(ctx, admin, node.Actor, "http://127.0.0.1:8383", 0)
+	must(t, err)
+	must(t, s.Heartbeat(ctx, node, registered.Epoch, session, h))
+	wantErr(t, s.Heartbeat(ctx, node, registered.Epoch, newSession, h), ErrConflict)
+	models, err := s.Nodes(ctx, admin)
+	must(t, err)
+	if len(models) != 1 || models[0].DevicePPM != nil || !models[0].Available {
+		t.Fatalf("unexpected node inventory: %+v", models)
+	}
+	v1, err := s.RegisterPack(ctx, admin, fixture("v1"))
+	must(t, err)
+	v2, err := s.RegisterPack(ctx, admin, fixture("v2"))
+	must(t, err)
+	routeFor := func(digest string, rev uint64) (Route, error) {
+		return s.PublishRoute(ctx, admin, "demo", Rollout{Expected: rev, Weights: []Weight{{Pack: digest, Percent: 100}}})
+	}
+	_, err = routeFor(v1.Digest, 0)
+	wantErr(t, err, ErrUnavailable)
+	d := Deployment{Node: node.Actor, Pack: v1.Digest, Epoch: 1}
+	_, err = s.Deploy(ctx, admin, d)
+	wantErr(t, err, ErrCapacity)
+	d.AllowCPU = true
+	instance, err := s.Deploy(ctx, admin, d)
+	must(t, err)
+	if instance.Execution != "cpu" {
+		t.Fatal("explicit CPU fallback was not applied")
+	}
+	_, err = s.NodePack(ctx, node, 1, session, v1.Digest)
+	wantErr(t, err, ErrMissing)
+	claim, err := s.NextNodeAction(ctx, node, 1, session)
+	must(t, err)
+	replay, err := s.NextNodeAction(ctx, node, 1, session)
+	must(t, err)
+	if claim.ID != instance.ID || claim.State != "fetching" || replay != claim {
+		t.Fatal("node action receipt is not stable")
+	}
+	_, err = s.NodePack(ctx, node, 1, session, v1.Digest)
+	must(t, err)
+	_, err = s.NodePack(ctx, node, 1, newSession, v1.Digest)
+	wantErr(t, err, ErrMissing)
+	phase := PhaseReport{Epoch: 1, Session: session, From: "fetching", To: "loading", Fetched: 126}
+	must(t, s.Report(ctx, node, instance.ID, phase))
+	must(t, s.Report(ctx, node, instance.ID, phase))
+	ms := 321
+	must(t, s.Report(ctx, node, instance.ID, PhaseReport{Epoch: 1, Session: session, From: "loading", To: "ready", ProbeMS: &ms, Engine: "llama-test"}))
+	route, err := routeFor(v1.Digest, 0)
+	must(t, err)
+	if route.Revision != 1 {
+		t.Fatal("first route missing")
+	}
+	_, err = routeFor(v2.Digest, 1)
+	wantErr(t, err, ErrUnavailable)
+	makeRequest := func(key, version string, context int) (Request, error) {
+		return s.Enqueue(ctx, app, Submission{Deduplication: key, Digest: warehouse.Digest([]byte(key + version)), Model: "demo", Version: version,
+			Context: context, MaxTokens: 20, Streaming: true, Timeout: 30 * time.Second})
+	}
+	_, err = makeRequest("oversize", "", 251)
+	wantErr(t, err, ErrContext)
+	a, err := makeRequest("same-a", "v1", 50)
+	must(t, err)
+	dup, err := makeRequest("same-a", "v1", 50)
+	must(t, err)
+	if !dup.Replayed || a.ID != dup.ID {
+		t.Fatal("duplicate created a new request")
+	}
+	_, err = makeRequest("same-a", "", 50)
+	wantErr(t, err, ErrConflict)
+	b, err := makeRequest("same-b", "", 50)
+	must(t, err)
+	var first, second Assignment
+	var firstErr, secondErr error
+	var join sync.WaitGroup
+	join.Add(2)
+	go func() { defer join.Done(); first, firstErr = s.Bind(ctx, app, a.ID) }()
+	go func() { defer join.Done(); second, secondErr = s.Bind(ctx, app, b.ID) }()
+	join.Wait()
+	must(t, firstErr)
+	wantErr(t, secondErr, ErrCapacity)
+	if first.Instance != instance.ID || first.ActualVersion != "v1" || second.ID != "" || first.Route == nil || *first.Route != 1 {
+		t.Fatal("the final slot was not assigned to the first queued request")
+	}
+	d.Pack = v2.Digest
+	other, err := s.Deploy(ctx, admin, d)
+	must(t, err)
+	_, err = s.NextNodeAction(ctx, node, 1, session)
+	must(t, err)
+	must(t, s.Report(ctx, node, other.ID, phase))
+	must(t, s.Report(ctx, node, other.ID, PhaseReport{Epoch: 1, Session: session, From: "loading", To: "ready", ProbeMS: &ms, Engine: "llama-test"}))
+	secondRoute, err := routeFor(v2.Digest, 1)
+	must(t, err)
+	third, err := makeRequest("new-c", "", 50)
+	must(t, err)
+	assigned, err := s.Bind(ctx, app, third.ID)
+	must(t, err)
+	if secondRoute.Revision != 2 || assigned.ActualVersion != "v2" || assigned.Instance == first.Instance {
+		t.Fatal("rollout did not isolate active requests")
+	}
+	rollback, err := s.PublishRoute(ctx, admin, "demo", Rollout{Expected: 2, Rollback: 1})
+	must(t, err)
+	if rollback.Revision != 3 || rollback.RollbackOf == nil || *rollback.RollbackOf != 1 {
+		t.Fatal("rollback source was not recorded")
+	}
+	_, err = s.Drain(ctx, admin, instance.ID)
+	must(t, err)
+	blocked, err := s.NextNodeAction(ctx, node, 1, session)
+	must(t, err)
+	if blocked.ID != "" {
+		t.Fatal("active instance was offered for eviction")
+	}
+	must(t, s.MarkFirstToken(ctx, app.Tenant, a.ID, 82))
+	settled, err := s.Finish(ctx, app.Tenant, a.ID, Completion{State: "failed", Failure: "upstream-eof"})
+	must(t, err)
+	if settled.State != "partial" || settled.FirstMS == nil || *settled.FirstMS != 82 {
+		t.Fatal("interrupted stream lost timing or was marked complete")
+	}
+	retired, err := s.NextNodeAction(ctx, node, 1, session)
+	must(t, err)
+	if retired.State != "evicting" || retired.ID != instance.ID {
+		t.Fatal("drained instance did not become safe to evict")
+	}
+	must(t, s.Report(ctx, node, retired.ID, PhaseReport{Epoch: 1, Session: session, From: "evicting", To: "evicted"}))
+	_, err = s.Bind(ctx, app, b.ID)
+	wantErr(t, err, ErrUnavailable)
+	_, err = s.Request(ctx, Identity{Tenant: "other", Actor: "backend", Role: "application"}, a.ID)
+	wantErr(t, err, ErrMissing)
+	must(t, s.RetireNode(ctx, admin, node.Actor, 1))
+	wantErr(t, s.Heartbeat(ctx, node, 1, session, h), ErrConflict)
+	stat, err := s.Metrics(ctx, admin)
+	must(t, err)
+	if len(stat.Requests) != 3 || len(stat.Hardware) != 1 || stat.Hardware[0].Usage != nil {
+		t.Fatal("metric evidence is incomplete")
+	}
+}
+
+func fixture(version string) warehouse.Manifest {
+	return warehouse.Manifest{Schema: 1, Model: "demo", Version: version, License: "Apache-2.0", Quantization: "Q4_K_M", Entry: "model.gguf",
+		MaxContext: 256, Resources: warehouse.Resource{CPUAllowed: true, RAMBytes: 128 << 20, KVPerToken: 4096, Slots: 1},
+		Health: warehouse.Probe{Prompt: "What is 2 + 2?", Contains: "4", TimeoutMS: 3000}, Files: []warehouse.Artifact{
+			{Name: "model.gguf", Bytes: 126, SHA256: warehouse.Digest([]byte(version)), Chunks: []string{warehouse.Digest([]byte(version))}},
+		}}
+}
+
+func must(t *testing.T, err error) {
+	t.Helper()
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+func wantErr(t *testing.T, err error, want error) {
+	t.Helper()
+	if !errors.Is(err, want) {
+		t.Fatalf("got %v, want %v", err, want)
+	}
+}
