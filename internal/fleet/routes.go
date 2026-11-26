@@ -24,12 +24,14 @@ type Route struct {
 	Actor      string    `json:"actor"`
 	RollbackOf *uint64   `json:"rollback_of,omitempty"`
 	Created    time.Time `json:"created_at"`
+	Replayed   bool      `json:"replayed,omitempty"`
 }
 
 type Rollout struct {
 	Expected uint64   `json:"expected_revision"`
 	Weights  []Weight `json:"weights,omitempty"`
 	Rollback uint64   `json:"rollback_revision,omitempty"`
+	Key      string   `json:"request_key,omitempty"`
 }
 
 func (s *Store) PublishRoute(ctx context.Context, i Identity, model string, input Rollout) (Route, error) {
@@ -37,12 +39,39 @@ func (s *Store) PublishRoute(ctx context.Context, i Identity, model string, inpu
 		return Route{}, ErrDenied
 	}
 	if !warehouse.ValidID(model) || input.Expected >= 1<<62 || (input.Rollback != 0 && len(input.Weights) != 0) ||
-		(input.Rollback == 0 && !validWeights(input.Weights)) {
+		(input.Rollback == 0 && !validWeights(input.Weights)) || (input.Key != "" && !dedupeKey.MatchString(input.Key)) {
 		return Route{}, ErrInvalid
+	}
+	input.Weights = append([]Weight(nil), input.Weights...)
+	sort.Slice(input.Weights, func(a, b int) bool { return input.Weights[a].Pack < input.Weights[b].Pack })
+	var digest string
+	if input.Key != "" {
+		encoded, err := json.Marshal(input)
+		if err != nil {
+			return Route{}, err
+		}
+		digest = warehouse.Digest(encoded)
 	}
 	return transaction(ctx, s, func(tx *sql.Tx) (Route, error) {
 		if _, _, err := lockTenant(ctx, tx, i.Tenant); err != nil {
 			return Route{}, err
+		}
+		if input.Key != "" {
+			var revision uint64
+			var priorDigest string
+			err := tx.QueryRowContext(ctx, `SELECT revision,change_digest FROM route_versions WHERE tenant=? AND model=? AND actor=? AND request_key=?`,
+				i.Tenant, model, i.Actor, input.Key).Scan(&revision, &priorDigest)
+			if err == nil {
+				if priorDigest != digest {
+					return Route{}, fmt.Errorf("%w: route request key reused with a different revision or policy", ErrConflict)
+				}
+				result, err := fetchRoute(ctx, tx, i.Tenant, model, revision)
+				result.Replayed = true
+				return result, err
+			}
+			if !errors.Is(err, sql.ErrNoRows) {
+				return Route{}, err
+			}
 		}
 		var current uint64
 		err := tx.QueryRowContext(ctx, "SELECT revision FROM routes WHERE tenant=? AND model=?", i.Tenant, model).Scan(&current)
@@ -52,7 +81,7 @@ func (s *Store) PublishRoute(ctx context.Context, i Identity, model string, inpu
 		if current != input.Expected {
 			return Route{}, ErrConflict
 		}
-		weights := append([]Weight(nil), input.Weights...)
+		weights := input.Weights
 		var source *uint64
 		if input.Rollback != 0 {
 			if input.Rollback >= current {
@@ -64,7 +93,6 @@ func (s *Store) PublishRoute(ctx context.Context, i Identity, model string, inpu
 			}
 			weights, source = prior.Weights, &input.Rollback
 		}
-		sort.Slice(weights, func(a, b int) bool { return weights[a].Pack < weights[b].Pack })
 		for _, target := range weights {
 			var ready int
 			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM instances p JOIN packs m ON (m.tenant,m.digest)=(p.tenant,p.pack)
@@ -88,8 +116,8 @@ func (s *Store) PublishRoute(ctx context.Context, i Identity, model string, inpu
 		if err != nil {
 			return Route{}, err
 		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO route_versions(tenant,model,revision,weights,actor,rollback_of)
-			VALUES(?,?,?,?,?,?)`, i.Tenant, model, next, string(encoded), i.Actor, source)
+		_, err = tx.ExecContext(ctx, `INSERT INTO route_versions(tenant,model,revision,weights,actor,rollback_of,request_key,change_digest)
+			VALUES(?,?,?,?,?,?,NULLIF(?,''),NULLIF(?,''))`, i.Tenant, model, next, string(encoded), i.Actor, source, input.Key, digest)
 		if err != nil {
 			return Route{}, err
 		}

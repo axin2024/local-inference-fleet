@@ -64,6 +64,17 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /api/instances", s.auth(mutate(func(r *http.Request, i fleet.Identity, in fleet.Deployment) (fleet.Instance, error) {
 		return s.store.Deploy(r.Context(), i, in)
 	})))
+	mux.HandleFunc("GET /api/instances/{instance}", s.auth(func(w http.ResponseWriter, r *http.Request, i fleet.Identity) {
+		result, err := s.store.Instance(r.Context(), i, r.PathValue("instance"))
+		respond(w, result, err)
+	}))
+	mux.HandleFunc("POST /api/deployment-batches", s.auth(mutate(func(r *http.Request, i fleet.Identity, in fleet.BatchInput) (fleet.Batch, error) {
+		return s.store.DeployBatch(r.Context(), i, in)
+	})))
+	mux.HandleFunc("GET /api/deployment-batches/{batch}", s.auth(func(w http.ResponseWriter, r *http.Request, i fleet.Identity) {
+		result, err := s.store.DeploymentBatch(r.Context(), i, r.PathValue("batch"))
+		respond(w, result, err)
+	}))
 	mux.HandleFunc("POST /api/instances/{instance}/drain", s.auth(func(w http.ResponseWriter, r *http.Request, i fleet.Identity) {
 		result, err := s.store.Drain(r.Context(), i, r.PathValue("instance"))
 		respond(w, result, err)
@@ -88,10 +99,48 @@ func (s *Server) Handler() http.Handler {
 		result, err := s.store.Request(r.Context(), i, r.PathValue("request"))
 		respond(w, result, err)
 	}))
+	mux.HandleFunc("GET /api/requests", s.auth(func(w http.ResponseWriter, r *http.Request, i fleet.Identity) {
+		filter, err := requestFilter(r)
+		if err != nil {
+			problem(w, err)
+			return
+		}
+		value, err := s.store.Requests(r.Context(), i, filter)
+		respond(w, value, err)
+	}))
+	mux.HandleFunc("GET /api/usage", s.auth(func(w http.ResponseWriter, r *http.Request, i fleet.Identity) {
+		filter, err := requestFilter(r)
+		if err != nil || filter.State != "" || filter.Before != "" {
+			problem(w, fleet.ErrInvalid)
+			return
+		}
+		value, err := s.store.Usage(r.Context(), i, filter)
+		respond(w, value, err)
+	}))
 	mux.HandleFunc("POST /api/limits", s.auth(mutate(func(r *http.Request, i fleet.Identity, in fleet.Limits) (fleet.Limits, error) {
 		return s.store.SetLimits(r.Context(), i, in)
 	})))
 	mux.HandleFunc("GET /api/metrics", s.auth(read(s.store.Metrics)))
+	mux.HandleFunc("GET /api/metrics/export", s.auth(func(w http.ResponseWriter, r *http.Request, i fleet.Identity) {
+		value, err := s.store.Metrics(r.Context(), i)
+		if err == nil {
+			w.Header().Set("Content-Disposition", `attachment; filename="fleet-metrics.json"`)
+		}
+		respond(w, value, err)
+	}))
+	mux.HandleFunc("GET /api/timeline/{object}", s.auth(func(w http.ResponseWriter, r *http.Request, i fleet.Identity) {
+		var before uint64
+		if raw := r.URL.Query().Get("before"); raw != "" {
+			var err error
+			before, err = strconv.ParseUint(raw, 10, 53)
+			if err != nil || before == 0 {
+				problem(w, fleet.ErrInvalid)
+				return
+			}
+		}
+		value, err := s.store.Timeline(r.Context(), i, r.PathValue("object"), before)
+		respond(w, value, err)
+	}))
 	mux.HandleFunc("POST /api/benchmarks", s.auth(mutate(func(r *http.Request, i fleet.Identity, in fleet.Benchmark) (fleet.Benchmark, error) {
 		return s.store.RecordBenchmark(r.Context(), i, in)
 	})))
@@ -108,6 +157,24 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/node/packs/{pack}/files/{file}", s.auth(s.nodeFile))
 	mux.HandleFunc("POST /v1/chat/completions", s.auth(s.infer))
 	return secureHeaders(mux)
+}
+
+func requestFilter(r *http.Request) (fleet.RequestFilter, error) {
+	q := r.URL.Query()
+	filter := fleet.RequestFilter{Model: q.Get("model"), State: q.Get("state"), Before: q.Get("before")}
+	for _, bound := range []struct {
+		key   string
+		value *time.Time
+	}{{"from", &filter.From}, {"until", &filter.Until}} {
+		if raw := q.Get(bound.key); raw != "" {
+			stamp, err := time.Parse(time.RFC3339Nano, raw)
+			if err != nil || stamp.Year() < 1000 || stamp.Year() > 9999 {
+				return fleet.RequestFilter{}, fleet.ErrInvalid
+			}
+			*bound.value = stamp
+		}
+	}
+	return filter, nil
 }
 
 func asset(name, media string) http.HandlerFunc {

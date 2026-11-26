@@ -282,6 +282,7 @@ func startNode(ctx context.Context, args []string) error {
 	flags.Int64Var(&config.Hardware.RAM, "ram", 0, "node's managed host RAM bytes")
 	flags.Int64Var(&config.Hardware.VRAM, "vram", 0, "node's managed VRAM bytes")
 	flags.Int64Var(&config.DiskLimit, "disk-limit", 0, "optional lower cache budget for testing")
+	flags.Int64Var(&config.DiskReserve, "disk-reserve", 0, "minimum filesystem free bytes to preserve when staging models")
 	if err := parse(flags, args); err != nil {
 		return err
 	}

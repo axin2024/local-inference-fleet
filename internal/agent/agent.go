@@ -35,6 +35,7 @@ type Config struct {
 	Threads     int
 	Hardware    fleet.Hardware
 	DiskLimit   int64
+	DiskReserve int64
 }
 
 type Agent struct {
@@ -52,7 +53,7 @@ type Agent struct {
 func New(ctx context.Context, config Config, logger *slog.Logger) (*Agent, error) {
 	origin, err := fleet.ValidateEndpoint(config.Authority)
 	if err != nil || !warehouse.ValidDigest(config.Token) || !warehouse.ValidID(config.Tenant) || !warehouse.ValidID(config.ID) ||
-		config.Epoch == 0 || len(config.DispatchKey) != 32 || config.DiskLimit < 0 || config.CachePath == "" {
+		config.Epoch == 0 || len(config.DispatchKey) != 32 || config.DiskLimit < 0 || config.DiskReserve < 0 || config.CachePath == "" {
 		return nil, errors.New("configure scoped node credentials, authority and cache")
 	}
 	config.Authority = origin.String()
@@ -127,21 +128,25 @@ func (a *Agent) heartbeatLoop(ctx context.Context) {
 	}
 }
 
-func (a *Agent) space() (int64, error) {
-	bytes, err := diskFree(a.config.CachePath)
-	if a.config.DiskLimit > 0 {
-		bytes = min(bytes, a.config.DiskLimit)
+func (a *Agent) space() (free, budget int64, err error) {
+	free, err = diskFree(a.config.CachePath)
+	if err != nil {
+		return 0, 0, err
 	}
-	return bytes, err
+	budget = max(0, free-a.config.DiskReserve)
+	if a.config.DiskLimit > 0 {
+		budget = min(budget, a.config.DiskLimit)
+	}
+	return free, budget, nil
 }
 
 func (a *Agent) beat(ctx context.Context) error {
 	hardware := a.config.Hardware
-	var err error
-	hardware.Disk, err = a.space()
+	free, budget, err := a.space()
 	if err != nil {
 		return err
 	}
+	hardware.Disk, hardware.DiskBudget = free, &budget
 	input := struct {
 		session
 		Hardware fleet.Hardware `json:"hardware"`
@@ -170,25 +175,36 @@ func (a *Agent) execute(parent context.Context, work fleet.Instance) {
 		}
 		return
 	}
+	if work.Engine != "" && work.Engine != a.config.Hardware.Engine {
+		if a.pool.Unload(work.ID) {
+			a.fail(parent, work, fleet.PhaseReport{Failure: "engine-requirement-mismatch"})
+		}
+		return
+	}
 	var pack fleet.Pack
 	if err := a.call(ctx, "GET", "/api/node/packs/"+work.Pack, nil, &pack); err != nil {
-		a.fail(parent, work, "manifest-unavailable")
+		a.fail(parent, work, fleet.PhaseReport{Failure: "manifest-unavailable"})
 		return
 	}
 	digest, _, err := pack.Manifest.Digest()
 	if err != nil || digest != work.Pack || pack.Digest != work.Pack {
-		a.fail(parent, work, "manifest-digest-mismatch")
+		a.fail(parent, work, fleet.PhaseReport{Failure: "manifest-digest-mismatch"})
 		return
 	}
 	if work.State == "fetching" {
+		// A lease recovery can return a previously prepared, idle instance to this phase.
+		// Discard its old process so readiness is proved against the reverified files.
+		if !a.pool.Unload(work.ID) {
+			return
+		}
 		progress, err := a.stage(ctx, pack.Manifest, work.Pack)
 		if err != nil {
-			kind := "artifact-transfer-failed"
+			report := fleet.PhaseReport{Reused: progress.Reused, Fetched: progress.Fetched, Failure: "artifact-transfer-failed"}
 			var short *warehouse.DiskShortfall
 			if errors.As(err, &short) {
-				kind = "disk-shortfall-" + strconv.FormatInt(short.Missing, 10)
+				report.Failure, report.DiskShortfall = "disk-shortfall", &short.Missing
 			}
-			a.fail(parent, work, kind)
+			a.fail(parent, work, report)
 			return
 		}
 		if err := a.report(ctx, work.ID, fleet.PhaseReport{From: "fetching", To: "loading", Reused: progress.Reused, Fetched: progress.Fetched}); err != nil {
@@ -200,12 +216,12 @@ func (a *Agent) execute(parent context.Context, work fleet.Instance) {
 	if !started {
 		entry, err := a.cache.Entry(ctx, pack.Manifest)
 		if err != nil {
-			a.fail(parent, work, "artifact-verification-failed")
+			a.fail(parent, work, fleet.PhaseReport{Failure: "artifact-verification-failed"})
 			return
 		}
 		millis, err = a.pool.Load(ctx, work.ID, entry, work.Execution, pack.Manifest)
 		if err != nil {
-			a.fail(parent, work, "engine-probe-failed")
+			a.fail(parent, work, fleet.PhaseReport{Failure: "engine-probe-failed"})
 			return
 		}
 	}
@@ -222,7 +238,7 @@ func (a *Agent) stage(ctx context.Context, manifest warehouse.Manifest, digest s
 	protected := a.pool.LoadedPacks()
 	protected[digest] = true
 	for {
-		free, err := a.space()
+		_, free, err := a.space()
 		if err != nil {
 			return warehouse.Progress{}, err
 		}
@@ -242,9 +258,10 @@ func (a *Agent) stage(ctx context.Context, manifest warehouse.Manifest, digest s
 	}
 }
 
-func (a *Agent) fail(ctx context.Context, work fleet.Instance, kind string) {
-	a.logger.Warn("deployment failed", "instance", work.ID, "reason", kind)
-	_ = a.report(ctx, work.ID, fleet.PhaseReport{From: work.State, To: "failed", Failure: kind})
+func (a *Agent) fail(ctx context.Context, work fleet.Instance, report fleet.PhaseReport) {
+	a.logger.Warn("deployment failed", "instance", work.ID, "reason", report.Failure)
+	report.From, report.To = work.State, "failed"
+	_ = a.report(ctx, work.ID, report)
 }
 
 func (a *Agent) report(ctx context.Context, id string, input fleet.PhaseReport) error {

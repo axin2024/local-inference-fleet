@@ -159,7 +159,7 @@ func (s *Server) infer(w http.ResponseWriter, r *http.Request, i fleet.Identity)
 	response, err := s.client.Do(upstream)
 	if err != nil {
 		done = interrupted(ctx, done, "engine-unreachable")
-		writeError(w, http.StatusBadGateway, done.Failure, "The bound engine did not receive the request successfully.")
+		writeEngineFailure(w, done.Failure, "The bound engine did not receive the request successfully.")
 		return
 	}
 	defer response.Body.Close()
@@ -172,12 +172,17 @@ func (s *Server) infer(w http.ResponseWriter, r *http.Request, i fleet.Identity)
 	w.Header().Set("X-Fleet-Model-Version", assignment.ActualVersion)
 	w.Header().Set("X-Fleet-Pack", assignment.Pack)
 	w.Header().Set("X-Fleet-Route-Revision", strconv.FormatUint(*assignment.Route, 10))
-	w.Header().Set("X-Fleet-Queue-Ms", strconv.FormatInt(assignment.QueueMS, 10))
+	w.Header().Set("X-Fleet-Queue-Ms", strconv.FormatInt(*assignment.QueueMS, 10))
+	if assignment.Attempt.Engine != nil {
+		w.Header().Set("X-Fleet-Engine", *assignment.Attempt.Engine)
+	}
 	if chat.Stream {
-		done = s.relayStream(ctx, w, response, i.Tenant, entry.ID, start)
+		done = relayStream(ctx, w, response, entry.ID, start, func(ms int64) {
+			_ = s.store.MarkFirstToken(ctx, i.Tenant, entry.ID, ms)
+		})
 		return
 	}
-	done = relayJSON(w, response)
+	done = relayJSON(ctx, w, response)
 }
 
 func (s *Server) awaitSlot(ctx context.Context, i fleet.Identity, id string) (fleet.Assignment, error) {
@@ -212,12 +217,13 @@ type chunk struct {
 	} `json:"usage"`
 }
 
-func relayJSON(w http.ResponseWriter, response *http.Response) fleet.Completion {
+func relayJSON(ctx context.Context, w http.ResponseWriter, response *http.Response) fleet.Completion {
 	var output chunk
 	data, err := io.ReadAll(io.LimitReader(response.Body, (1<<20)+1))
 	if err != nil || len(data) > 1<<20 || json.Unmarshal(data, &output) != nil || len(output.Choices) != 1 {
-		writeError(w, http.StatusBadGateway, "invalid-engine-output", "The bound engine returned an invalid completion.")
-		return fleet.Completion{State: "failed", Failure: "invalid-engine-output"}
+		done := interrupted(ctx, fleet.Completion{}, "invalid-engine-output")
+		writeEngineFailure(w, done.Failure, "The bound engine returned an invalid or incomplete completion.")
+		return done
 	}
 	choice := output.Choices[0].Message
 	count := int64(len(choice.Text) + len(choice.Reasoning))
@@ -231,7 +237,18 @@ func relayJSON(w http.ResponseWriter, response *http.Response) fleet.Completion 
 	return done
 }
 
-func (s *Server) relayStream(ctx context.Context, w http.ResponseWriter, res *http.Response, tenant, id string, started time.Time) fleet.Completion {
+func writeEngineFailure(w http.ResponseWriter, kind, message string) {
+	switch kind {
+	case "client-disconnected":
+		return
+	case "engine-timeout":
+		writeError(w, http.StatusGatewayTimeout, kind, "The request deadline elapsed on the bound engine.")
+	default:
+		writeError(w, http.StatusBadGateway, kind, message)
+	}
+}
+
+func relayStream(ctx context.Context, w http.ResponseWriter, res *http.Response, id string, started time.Time, firstToken func(int64)) fleet.Completion {
 	done := fleet.Completion{State: "failed", Failure: "engine-stream-interrupted"}
 	if media, _, _ := strings.Cut(res.Header.Get("Content-Type"), ";"); media != "text/event-stream" {
 		writeError(w, http.StatusBadGateway, "invalid-engine-output", "The bound engine did not return an event stream.")
@@ -267,7 +284,7 @@ func (s *Server) relayStream(ctx context.Context, w http.ResponseWriter, res *ht
 				if count > 0 && done.FirstMS == nil {
 					millis := time.Since(started).Milliseconds()
 					done.FirstMS = &millis
-					_ = s.store.MarkFirstToken(ctx, tenant, id, millis)
+					firstToken(millis)
 				}
 			}
 		}

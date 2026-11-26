@@ -3,12 +3,14 @@ package fleet
 import (
 	"context"
 	"errors"
-	"github.com/axin2024/local-inference-fleet/internal/warehouse"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/axin2024/local-inference-fleet/internal/warehouse"
 )
 
 func TestMySQLDeploymentAndAdmission(t *testing.T) {
@@ -89,6 +91,36 @@ func TestMySQLDeploymentAndAdmission(t *testing.T) {
 		return s.Enqueue(ctx, app, Submission{Deduplication: key, Digest: warehouse.Digest([]byte(key + version)), Model: "demo", Version: version,
 			Context: context, MaxTokens: 20, Streaming: true, Timeout: 30 * time.Second})
 	}
+	t.Run("expired lease blocks work until the same process revalidates", func(t *testing.T) {
+		_, err := s.db.ExecContext(ctx, `UPDATE nodes SET last_heartbeat=DATE_SUB(UTC_TIMESTAMP(6),INTERVAL 16 SECOND)
+			WHERE tenant=? AND id=?`, node.Tenant, node.Actor)
+		must(t, err)
+		_, err = s.NextNodeAction(ctx, node, 1, session)
+		wantErr(t, err, ErrUnavailable)
+		_, err = routeFor(v1.Digest, 1)
+		wantErr(t, err, ErrUnavailable)
+		queued, err := makeRequest("expired-lease", "v1", 50)
+		must(t, err)
+		_, err = s.Bind(ctx, app, queued.ID)
+		wantErr(t, err, ErrUnavailable)
+		must(t, s.Heartbeat(ctx, node, 1, session, h))
+		_, err = s.Bind(ctx, app, queued.ID)
+		wantErr(t, err, ErrUnavailable)
+		claim, err := s.NextNodeAction(ctx, node, 1, session)
+		must(t, err)
+		if claim.ID != instance.ID || claim.State != "fetching" || claim.ProbeMS != nil {
+			t.Fatalf("old readiness survived an expired lease: %+v", claim)
+		}
+		must(t, s.Report(ctx, node, claim.ID, phase))
+		must(t, s.Report(ctx, node, claim.ID, PhaseReport{Epoch: 1, Session: session, From: "loading", To: "ready", ProbeMS: &ms, Engine: "llama-test"}))
+		recovered, err := s.Bind(ctx, app, queued.ID)
+		must(t, err)
+		if recovered.Instance != claim.ID || recovered.Attempt == nil || recovered.Attempt.Engine == nil || *recovered.Attempt.Engine != h.Engine {
+			t.Fatalf("recovered assignment lost its validated engine: %+v", recovered)
+		}
+		_, err = s.Finish(ctx, app.Tenant, recovered.ID, Completion{State: "completed"})
+		must(t, err)
+	})
 	_, err = makeRequest("oversize", "", 251)
 	wantErr(t, err, ErrContext)
 	a, err := makeRequest("same-a", "v1", 50)
@@ -148,6 +180,10 @@ func TestMySQLDeploymentAndAdmission(t *testing.T) {
 	if settled.State != "partial" || settled.FirstMS == nil || *settled.FirstMS != 82 {
 		t.Fatal("interrupted stream lost timing or was marked complete")
 	}
+	if settled.Attempt == nil || settled.Attempt.Version != "v1" || settled.Attempt.Execution != "cpu" ||
+		settled.QueueMS == nil || settled.ExecutionMS == nil || settled.GenerationMS == nil {
+		t.Fatalf("completed attempt did not preserve model and timing: %+v", settled)
+	}
 	retired, err := s.NextNodeAction(ctx, node, 1, session)
 	must(t, err)
 	if retired.State != "evicting" || retired.ID != instance.ID {
@@ -162,9 +198,122 @@ func TestMySQLDeploymentAndAdmission(t *testing.T) {
 	wantErr(t, s.Heartbeat(ctx, node, 1, session, h), ErrConflict)
 	stat, err := s.Metrics(ctx, admin)
 	must(t, err)
-	if len(stat.Requests) != 3 || len(stat.Hardware) != 1 || stat.Hardware[0].Usage != nil {
+	if len(stat.Requests) != 4 || len(stat.Hardware) == 0 || stat.Hardware[0].Usage != nil {
 		t.Fatal("metric evidence is incomplete")
 	}
+	t.Run("batch preserves partial decisions and exact replay", func(t *testing.T) {
+		batchNode := Identity{Tenant: admin.Tenant, Actor: "batch-node", Role: "node"}
+		_, err := s.ConfigureNode(ctx, admin, batchNode.Actor, "http://127.0.0.1:8384", 0)
+		must(t, err)
+		must(t, s.Heartbeat(ctx, batchNode, 1, newSession, h))
+		budget := int64(130 << 20)
+		selection := BatchInput{Key: "acceptance-batch", Pack: v2.Digest, Engine: h.Engine, MaxRAM: &budget, AllowCPU: true,
+			Targets: []BatchTarget{{Node: batchNode.Actor, Epoch: 1}, {Node: node.Actor, Epoch: 1}}}
+		batch, err := s.DeployBatch(ctx, admin, selection)
+		must(t, err)
+		if len(batch.Items) != 2 || batch.Items[0].Instance == nil || batch.Items[0].EstimatedFree == nil ||
+			batch.Items[0].EstimatedFree.RAM != h.RAM-v2.Manifest.Resources.RAMBytes || batch.Items[0].Instance.Engine != h.Engine ||
+			batch.Items[1].Code != "unavailable" || batch.Items[1].Instance != nil {
+			t.Fatalf("incorrect batch receipt: %+v", batch)
+		}
+		child := batch.Items[0].Instance.ID
+		claim, err := s.NextNodeAction(ctx, batchNode, 1, newSession)
+		must(t, err)
+		if claim.ID != child || claim.Engine != h.Engine {
+			t.Fatalf("batch did not schedule its pinned instance: %+v", claim)
+		}
+		phase := PhaseReport{Epoch: 1, Session: newSession, From: "fetching", To: "loading"}
+		must(t, s.Report(ctx, batchNode, child, phase))
+		phase = PhaseReport{Epoch: 1, Session: newSession, From: "loading", To: "ready", ProbeMS: &ms, Engine: "wrong-engine"}
+		wantErr(t, s.Report(ctx, batchNode, child, phase), ErrInvalid)
+		phase.Engine = h.Engine
+		must(t, s.Report(ctx, batchNode, child, phase))
+		replay, err := s.DeployBatch(ctx, admin, selection)
+		must(t, err)
+		if !replay.Replayed || replay.ID != batch.ID || replay.Items[0].Instance.ID != child || replay.Items[0].Instance.State != "pending" {
+			t.Fatalf("batch replay failed to preserve committed receipt: %+v", replay)
+		}
+		selection.Engine = "different-engine"
+		_, err = s.DeployBatch(ctx, admin, selection)
+		wantErr(t, err, ErrConflict)
+		status, err := s.Instance(ctx, admin, child)
+		must(t, err)
+		if status.State != "ready" {
+			t.Fatalf("live child does not reflect completed work: %+v", status)
+		}
+		outsider := Identity{Tenant: "other", Actor: admin.Actor, Role: "admin"}
+		_, err = s.DeploymentBatch(ctx, outsider, batch.ID)
+		wantErr(t, err, ErrMissing)
+		timeline, err := s.Timeline(ctx, admin, child, 0)
+		must(t, err)
+		if len(timeline.Events) != 4 || timeline.Events[0].Action != "deployment-ready" || timeline.Events[0].Actor != batchNode.Actor ||
+			strings.Contains(string(timeline.Events[0].Detail), newSession) {
+			t.Fatalf("unexpected child timeline or leaked session: %+v", timeline)
+		}
+		hidden, err := s.Timeline(ctx, outsider, child, 0)
+		must(t, err)
+		if len(hidden.Events) != 0 {
+			t.Fatalf("other tenant could read instance timeline: %+v", hidden)
+		}
+	})
+
+	t.Run("old node generation cannot return after retirement and replacement", func(t *testing.T) {
+		_, err := s.Finish(ctx, app.Tenant, third.ID, Completion{State: "completed"})
+		must(t, err)
+		final, err := s.NextNodeAction(ctx, node, 1, session)
+		must(t, err)
+		if final.ID != other.ID || final.State != "evicting" {
+			t.Fatalf("retired generation did not offer its last drained instance: %+v", final)
+		}
+		must(t, s.Report(ctx, node, final.ID, PhaseReport{Epoch: 1, Session: session, From: "evicting", To: "evicted"}))
+		newNode, err := s.ConfigureNode(ctx, admin, node.Actor, "http://127.0.0.1:8383", 1)
+		must(t, err)
+		if newNode.Epoch != 2 {
+			t.Fatalf("replacement did not advance generation: %+v", newNode)
+		}
+		must(t, s.Heartbeat(ctx, node, 2, newSession, h))
+		wantErr(t, s.Heartbeat(ctx, node, 1, session, h), ErrMissing)
+	})
+
+	t.Run("usage window preserves unknown samples and paginates ties", func(t *testing.T) {
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		_, err := s.SetLimits(ctx, admin, Limits{Active: 8, Queued: 160})
+		must(t, err)
+		measured, err := makeRequest("measured", "v2", 50)
+		must(t, err)
+		assignment, err := s.Bind(ctx, app, measured.ID)
+		must(t, err)
+		if assignment.Attempt == nil || assignment.Attempt.Version != "v2" {
+			t.Fatalf("unexpected measured attempt: %+v", assignment)
+		}
+		prompt, output := int64(8), int64(0)
+		_, err = s.Finish(ctx, app.Tenant, measured.ID, Completion{State: "completed", Prompt: &prompt, Generated: &output})
+		must(t, err)
+		for index := range 102 {
+			_, err := makeRequest("paging-"+strconv.Itoa(index), "v2", 50)
+			must(t, err)
+		}
+		_, err = s.db.ExecContext(ctx, "UPDATE inference_requests SET enqueued_at=? WHERE tenant=? AND dedupe_key LIKE 'paging-%'", now, app.Tenant)
+		must(t, err)
+		filter := RequestFilter{Model: "demo", State: "queued", From: now, Until: now.Add(time.Minute)}
+		page, err := s.Requests(ctx, admin, filter)
+		must(t, err)
+		if len(page.Requests) != 100 || page.Before == "" {
+			t.Fatalf("incorrect first page: %d requests, cursor %q", len(page.Requests), page.Before)
+		}
+		filter.Before = page.Before
+		next, err := s.Requests(ctx, admin, filter)
+		must(t, err)
+		if len(next.Requests) != 2 || next.Before != "" || next.Requests[0].ID >= page.Before {
+			t.Fatalf("pagination repeated or lost tied records: %+v", next)
+		}
+		rows, err := s.Usage(ctx, admin, RequestFilter{Model: "demo", From: now, Until: now.Add(time.Minute)})
+		must(t, err)
+		if len(rows) != 2 || rows[0].State != "queued" || rows[0].Requests != 102 || rows[0].OutputTokens != nil ||
+			rows[1].State != "completed" || rows[1].MeasuredOutput != 1 || rows[1].OutputTokens == nil || *rows[1].OutputTokens != 0 {
+			t.Fatalf("report did not separate a measured zero from missing data: %+v", rows)
+		}
+	})
 }
 
 func fixture(version string) warehouse.Manifest {

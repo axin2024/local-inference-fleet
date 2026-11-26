@@ -31,9 +31,28 @@ func TestStageResumesAndProtectsLoadedPackages(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	remote := func(_ context.Context, _ Artifact, offset int64, into []byte) error {
+	source, err := OpenStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer source.Close()
+	if _, err := source.Stage(ctx, manifest, file.Bytes+int64(len(encoded)), func(_ context.Context, _ Artifact, offset int64, into []byte) error {
 		copy(into, data[offset:])
 		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	upstream, artifact, err := source.File(digest, file.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upstream.Close()
+	if artifact.SHA256 != file.SHA256 {
+		t.Fatalf("source package hash = %s, want %s", artifact.SHA256, file.SHA256)
+	}
+	remote := func(_ context.Context, _ Artifact, offset int64, into []byte) error {
+		_, err := upstream.ReadAt(into, offset)
+		return err
 	}
 	aborted := errors.New("link lost")
 	_, err = store.Stage(ctx, manifest, file.Bytes+int64(len(encoded)), func(ctx context.Context, file Artifact, offset int64, into []byte) error {
@@ -63,7 +82,12 @@ func TestStageResumesAndProtectsLoadedPackages(t *testing.T) {
 	if !errors.As(err, &short) || short.Missing != 1 {
 		t.Fatalf("expected one missing byte, got %v", err)
 	}
-	progress, err := store.Stage(ctx, manifest, estimate, remote)
+	progress, err := store.Stage(ctx, manifest, estimate, func(ctx context.Context, file Artifact, offset int64, into []byte) error {
+		if offset < ChunkSize {
+			t.Fatalf("destination requested verified bytes at offset %d", offset)
+		}
+		return remote(ctx, file, offset, into)
+	})
 	if err != nil || progress.Reused != ChunkSize || progress.Fetched != ChunkSize+32 {
 		t.Fatalf("bad resume result %+v, %v", progress, err)
 	}
@@ -86,5 +110,11 @@ func TestStageResumesAndProtectsLoadedPackages(t *testing.T) {
 	}
 	if _, err := store.Manifest(digest); err != nil {
 		t.Fatalf("loaded package was lost: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(root, digest, file.Name), make([]byte, file.Bytes), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if entry, err := store.Entry(ctx, manifest); err == nil || entry != "" {
+		t.Fatalf("tampered committed weights were handed to the loader: %q %v", entry, err)
 	}
 }

@@ -1,0 +1,16 @@
+{
+  "previous_binary": "v1.0.0 (27be2b99b1daccdffb7d9a1a8251127c880f4379)",
+  "mysql": "8.4.13",
+  "before_schema": 2,
+  "after_schema": 3,
+  "restored_schema": 3,
+  "request_id": "7a38c8c922ecf7cd6c4ac4e215e305b4",
+  "instance_id": "4a689ba7dc648f68b81ef1c8cdb81652",
+  "pack": "be3e3a29020573d729cd002dee83ff2041e4b6ee385cbe367643f9ec8395b5c7",
+  "route_revision": 1,
+  "restored_model_sha256": "cecac742d0e4c94798fceaa79d8da4e2e5df56a83752d5668906f23c2f875d96",
+  "restored_requests": 1,
+  "restored_attempts": 1,
+  "dispatch_count": 1,
+  "backend": "local recorded HTTP fixture"
+}

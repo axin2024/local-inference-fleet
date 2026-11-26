@@ -146,10 +146,13 @@ func (s *Store) Stage(ctx context.Context, manifest Manifest, freeBytes int64, f
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, err := s.root.Lstat(filepath.Join(digest, "manifest.json")); err == nil {
+		if err := s.Verify(ctx, manifest); err != nil {
+			return progress, err
+		}
 		for _, file := range manifest.Files {
 			progress.Reused += file.Bytes
 		}
-		return progress, s.Verify(ctx, manifest)
+		return progress, nil
 	} else if !errors.Is(err, fs.ErrNotExist) {
 		return progress, err
 	}

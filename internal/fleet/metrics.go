@@ -10,11 +10,12 @@ import (
 )
 
 type DeviceSample struct {
-	Node  string    `json:"node"`
-	Time  time.Time `json:"time"`
-	Epoch uint64    `json:"epoch"`
-	Disk  int64     `json:"disk_free_bytes"`
-	Usage *int      `json:"device_usage_ppm"`
+	Node       string    `json:"node"`
+	Time       time.Time `json:"time"`
+	Epoch      uint64    `json:"epoch"`
+	Disk       int64     `json:"disk_free_bytes"`
+	DiskBudget *int64    `json:"disk_budget_bytes"`
+	Usage      *int      `json:"device_usage_ppm"`
 }
 
 type Metrics struct {
@@ -66,7 +67,7 @@ func (s *Store) Metrics(ctx context.Context, i Identity) (Metrics, error) {
 	if !i.Can("operator") {
 		return result, ErrDenied
 	}
-	requests, err := s.db.QueryContext(ctx, "SELECT "+requestColumns+" FROM inference_requests WHERE tenant=? ORDER BY enqueued_at DESC,id LIMIT 250", i.Tenant)
+	requests, err := s.db.QueryContext(ctx, requestSelect+" WHERE r.tenant=? ORDER BY r.enqueued_at DESC,r.id LIMIT 250", i.Tenant)
 	if err != nil {
 		return result, err
 	}
@@ -81,7 +82,7 @@ func (s *Store) Metrics(ctx context.Context, i Identity) (Metrics, error) {
 	if err := requests.Err(); err != nil {
 		return result, err
 	}
-	hardware, err := s.db.QueryContext(ctx, `SELECT node,window_start,epoch,disk_free,usage_ppm FROM device_samples
+	hardware, err := s.db.QueryContext(ctx, `SELECT node,window_start,epoch,disk_free,disk_budget_bytes,usage_ppm FROM device_samples
 		WHERE tenant=? ORDER BY window_start DESC,node LIMIT 240`, i.Tenant)
 	if err != nil {
 		return result, err
@@ -89,7 +90,7 @@ func (s *Store) Metrics(ctx context.Context, i Identity) (Metrics, error) {
 	defer hardware.Close()
 	for hardware.Next() {
 		var sample DeviceSample
-		if err := hardware.Scan(&sample.Node, &sample.Time, &sample.Epoch, &sample.Disk, &sample.Usage); err != nil {
+		if err := hardware.Scan(&sample.Node, &sample.Time, &sample.Epoch, &sample.Disk, &sample.DiskBudget, &sample.Usage); err != nil {
 			return result, err
 		}
 		result.Hardware = append(result.Hardware, sample)

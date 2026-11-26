@@ -1,0 +1,195 @@
+"""Rehearse a previous released binary, schema migration, and independent database restore."""
+
+import argparse
+import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import threading
+import urllib.error
+
+from rehearsal import check, close_process, fetch, loopback, wait_until
+
+
+class ReplayEngine(BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = self.rfile.read(int(self.headers["Content-Length"]))
+        if self.path != "/dispatch" or not self.headers.get("X-Fleet-Permit") or not body:
+            self.send_error(400)
+            return
+        self.server.invocations += 1
+        result = json.dumps({"choices": [{"message": {"content": "4"}}],
+                             "usage": {"prompt_tokens": 9, "completion_tokens": 1}}).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(result)))
+        self.end_headers()
+        self.wfile.write(result)
+
+    def log_message(self, *args):
+        pass
+
+
+def run(args):
+    root = Path(args.fixture).resolve()
+    legacy = Path(args.previous).resolve(strict=True)
+    current = root / ("fleet-new.exe" if os.name == "nt" else "fleet-new")
+    output = Path(args.evidence).resolve()
+    subprocess.run(["go", "build", "-trimpath", "-o", str(current), "./cmd/fleet"], check=True)
+    source_dsn, restore_dsn = os.environ["FLEET_TEST_DSN"], os.environ["FLEET_RESTORE_DSN"]
+    match = re.fullmatch(r"fleet_test:[0-9a-f]+@tcp\(127\.0\.0\.1:(\d+)\)/fleet_test", source_dsn)
+    check(match is not None, "upgrade rehearsal requires the disposable database runner")
+    mysql_dir = Path(args.mysql_bin).resolve(strict=True)
+    mysql = mysql_dir / ("mysql.exe" if os.name == "nt" else "mysql")
+    dump = mysql_dir / ("mysqldump.exe" if os.name == "nt" else "mysqldump")
+    sql_options = ["--no-defaults", "--user=fleet_test", "--protocol=TCP", "--host=127.0.0.1", "--port=" + match[1]]
+    env = dict(os.environ, FLEET_MYSQL_DSN=source_dsn)
+
+    def cli(binary, *words, extra=None):
+        return subprocess.check_output([str(binary), *map(str, words)], env=env | (extra or {}), timeout=60).strip()
+
+    def sql(database, statement):
+        return subprocess.check_output([str(mysql), *sql_options, "--batch", "--skip-column-names", "--database=" + database,
+                                        "--execute=" + statement], timeout=45).decode().strip()
+
+    def token(actor, role):
+        return json.loads(cli(legacy, "provision", "-tenant", "upgrade", "-actor", actor, "-role", role))["token"]
+
+    services = []
+
+    def serve(binary, registry, dsn):
+        address = loopback()
+        process = subprocess.Popen([str(binary), "serve", "-listen", address, "-registry", str(registry)],
+                                   env=env | {"FLEET_MYSQL_DSN": dsn},
+                                   creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+        services.append(process)
+        origin = "http://" + address
+
+        def ready():
+            if process.poll() is not None:
+                raise RuntimeError("control plane exited before readiness")
+            try:
+                return api(origin, "/api/health", "")["status"] == "ready"
+            except OSError:
+                return False
+
+        wait_until("control-plane readiness", ready, 30)
+        return process, origin
+
+    def api(origin, path, credential, body=None, headers=None):
+        with fetch(origin, path, credential, body, headers) as response:
+            return json.load(response)
+
+    def receipt(origin, identifier, credential):
+        record = api(origin, "/api/requests/" + identifier, credential)
+        return record if record.get("ended_at") else None
+
+    engine = ThreadingHTTPServer(("127.0.0.1", 0), ReplayEngine)
+    engine.invocations = 0
+    thread = threading.Thread(target=engine.serve_forever, daemon=True)
+    thread.start()
+    try:
+        previous_version = cli(legacy, "version").decode()
+        check(re.fullmatch(r"v1\.0\.0 \([0-9a-f]{40}\)", previous_version) is not None, "expected the v1.0.0 release binary")
+        cli(legacy, "migrate")
+        before_schema = sql("fleet_test", "SELECT version FROM schema_migrations")
+        check(before_schema == "2", "previous binary did not install schema 2")
+        env["FLEET_DISPATCH_KEY"] = cli(legacy, "secret").decode()
+        admin, app, node = token("operator", "admin"), token("app", "application"), token("node-old", "node")
+        source = root / "package"
+        source.mkdir()
+        weight = b"GGUF\x03\x00\x00\x00" + b"upgrade replay header"
+        (source / "model.gguf").write_bytes(weight)
+        (source / "manifest.json").write_bytes(cli(legacy, "manifest", "-dir", source, "-model", "upgrade-fixture", "-version", "old",
+            "-license", "Apache-2.0", "-quantization", "replay", "-cpu-allowed", "-context", 256, "-ram", 128 << 20,
+            "-kv-per-token", 1024, "-probe-prompt", "say 4", "-probe-expect", "4"))
+        registry = root / "registry"
+        pack = json.loads(cli(legacy, "import", "-dir", source, "-registry", registry, "-accept-license", "Apache-2.0",
+                              extra={"FLEET_TOKEN": admin}))["pack"]["digest"]
+        legacy_control, old_origin = serve(legacy, registry, source_dsn)
+        api(old_origin, "/api/nodes/node-old", admin, {"endpoint": f"http://127.0.0.1:{engine.server_port}", "expected_epoch": 0})
+        session = "1" * 32
+        identity = {"epoch": 1, "session": session}
+        api(old_origin, "/api/node/heartbeat", node, identity | {"hardware": {"engine": "fixture-engine", "device": "fixture CPU",
+                                                                            "ram_bytes": 1 << 30, "disk_free_bytes": 2 << 30}})
+        item = api(old_origin, "/api/instances", admin, {"node": "node-old", "node_epoch": 1, "pack": pack, "allow_cpu": True})
+        work = api(old_origin, "/api/node/actions", node, identity)
+        check(work["id"] == item["id"] and work["state"] == "fetching", "previous node did not claim deployment")
+        path = "/api/node/instances/" + item["id"]
+        phase = {"node_epoch": 1, "session": session}
+        api(old_origin, path, node, phase | {"from": "fetching", "to": "loading", "fetched_bytes": len(weight)})
+        api(old_origin, path, node, phase | {"from": "loading", "to": "ready", "probe_ms": 5, "engine_ref": "fixture-engine"})
+        route_path = "/api/routes/upgrade-fixture"
+        api(old_origin, route_path, admin, {"expected_revision": 0, "weights": [{"pack": pack, "percent": 100}]})
+        chat = {"model": "upgrade-fixture", "messages": [{"role": "user", "content": "What is 2 plus 2?"}], "max_tokens": 8}
+        chat_path = "/v1/chat/completions"
+        key = {"X-Request-ID": "old-committed-response"}
+        with fetch(old_origin, chat_path, app, chat, key) as response:
+            request_id = response.headers["X-Fleet-Request"]
+            check(json.load(response)["choices"][0]["message"]["content"] == "4", "old HTTP result changed")
+        before = wait_until("previous binary request settlement", lambda: receipt(old_origin, request_id, app))
+        check(before["state"] == "completed" and before["generated_tokens"] == 1, "old receipt was never committed")
+        close_process(legacy_control)
+        cli(current, "migrate")
+        schema = sql("fleet_test", "SELECT version FROM schema_migrations")
+        check(schema == "3", "current schema migration incomplete")
+        latest_control, origin = serve(current, registry, source_dsn)
+
+        def verify(origin):
+            historical = api(origin, "/api/requests/" + request_id, app)
+            check(historical["id"] == before["id"] and historical["pack"] == pack and historical["instance"] == item["id"] and
+                  historical["generated_tokens"] == before["generated_tokens"] and historical["state"] == "completed" and
+                  historical["attempt"] == {"model_version": "old", "execution": "cpu", "engine_ref": None}, "old request binding changed")
+            check(api(origin, route_path, admin)["revision"] == 1, "old route revision changed")
+            try:
+                api(origin, chat_path, app, chat, key)
+                raise RuntimeError("retry was redispatched")
+            except urllib.error.HTTPError as error:
+                with error:
+                    replay = json.load(error)
+                    check(error.code == 409 and replay["request"]["id"] == request_id, "same-key receipt changed after migration")
+            return historical
+
+        verify(origin)
+        close_process(latest_control)
+        backup = root / "fleet.sql"
+        with backup.open("wb") as sql_dump:
+            subprocess.run([str(dump), *sql_options, "--single-transaction", "--hex-blob", "--no-tablespaces", "fleet_test"],
+                           stdout=sql_dump, check=True, timeout=60)
+        with backup.open("rb") as sql_dump:
+            subprocess.run([str(mysql), *sql_options, "--database=fleet_restore"], stdin=sql_dump, check=True, timeout=60)
+        restored_registry = root / "restored-registry"
+        shutil.copytree(registry, restored_registry)
+        copied = restored_registry / pack / "model.gguf"
+        check(copied.read_bytes() == weight, "restored registry hash changed")
+        _, restored_origin = serve(current, restored_registry, restore_dsn)
+        verify(restored_origin)
+        count = sql("fleet_restore", "SELECT COUNT(*) FROM inference_requests")
+        attempts = sql("fleet_restore", "SELECT COUNT(*) FROM inference_attempts")
+        check(count == attempts == "1" and engine.invocations == 1, "migration or recovery caused duplicate dispatch")
+        result = {"previous_binary": previous_version, "mysql": sql("fleet_restore", "SELECT VERSION()"),
+                  "before_schema": int(before_schema), "after_schema": int(schema),
+                  "restored_schema": int(sql("fleet_restore", "SELECT version FROM schema_migrations")),
+                  "request_id": request_id, "instance_id": item["id"], "pack": pack, "route_revision": 1,
+                  "restored_model_sha256": hashlib.sha256(weight).hexdigest(), "restored_requests": int(count),
+                  "restored_attempts": int(attempts), "dispatch_count": engine.invocations, "backend": "local recorded HTTP fixture"}
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+        print(json.dumps(result, indent=2))
+    finally:
+        for service in reversed(services):
+            close_process(service)
+        engine.shutdown()
+        engine.server_close()
+        thread.join(timeout=5)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    for argument in ("fixture", "previous", "mysql-bin", "evidence"):
+        parser.add_argument("--" + argument, required=True)
+    run(parser.parse_args())

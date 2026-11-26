@@ -45,6 +45,23 @@
           <button>创建部署</button>
         </form></article>
       </div>
+      <article><h2>批量部署</h2>
+        <form id="deploy-batch" class="stack">
+          <div class="split">
+            <label>节点，可多选<select id="batch-nodes" multiple size="4" required></select></label>
+            <div class="stack"><label>模型包<select id="batch-pack" required></select></label>
+              <label>指定引擎版本<input id="batch-engine" maxlength="96"></label>
+              <div class="row"><label>每节点 RAM 上限（MiB）<input id="batch-ram" type="number" min="0" max="34359738368" step="1"></label>
+              <label>每节点显存上限（MiB）<input id="batch-vram" type="number" min="0" max="34359738368" step="1"></label></div>
+            </div>
+          </div>
+          <label class="inline"><input type="checkbox" id="batch-cpu">允许 CPU 执行</label>
+          <button>提交选中节点</button>
+        </form>
+        <form id="find-batch" class="row"><label>批次 ID<input id="batch-id" required pattern="[a-f0-9]{32}"></label><button class="secondary">查阅批次</button></form>
+        <div class="scroll" id="batch-results"></div>
+        <button id="batch-retry" type="button" class="secondary" hidden>保留失败节点供重试</button>
+      </article>
       <article><h2>灰度与回滚</h2>
         <form id="route" class="stack">
           <div class="row"><label>模型<input id="route-model" required></label><label>当前修订<input id="route-revision" type="number" min="0" value="0" required></label><button id="route-detail" type="button" class="secondary">查看当前路由</button></div>
@@ -61,16 +78,35 @@
           <div class="row"><label>模型<input id="infer-model" required></label><label>固定版本<input id="infer-version"></label></div>
           <label>输入<textarea id="prompt" rows="6" required></textarea></label>
           <div class="row"><label>生成上限<input id="max-tokens" type="number" min="1" max="8192" value="128" required></label>
+          <label>超时毫秒<input id="infer-timeout" type="number" min="2000" max="180000" step="1" value="30000" required></label>
           <label class="inline"><input type="checkbox" id="stream" checked>流式</label></div>
           <div class="row"><button>运行</button><button type="button" id="cancel" class="secondary" disabled>停止接收</button></div>
         </form></article>
-        <article><h2>返回内容</h2><p id="result-meta" class="muted"></p><pre id="result"></pre></article>
+        <article><h2>返回内容</h2><p id="result-meta" class="muted"></p><pre id="result"></pre>
+          <form id="inspect-request" class="row"><label>请求 ID<input id="inspect-request-id" required pattern="[a-f0-9]{32}"></label><button type="submit" class="secondary">查询回执</button></form>
+          <pre id="request-receipt" hidden></pre>
+        </article>
       </div>
     </section>
     <section id="operations" class="tab" hidden>
-      <article><div class="heading"><h2>请求时间线</h2><button id="refresh-metrics" type="button" class="secondary">刷新</button></div><div class="scroll" id="requests"></div></article>
+      <article><div class="heading"><h2>请求计量</h2><div class="row"><button id="refresh-metrics" type="button" class="secondary">刷新</button><button id="export-metrics" type="button" class="secondary">下载数据</button></div></div>
+        <form id="filter-requests" class="row">
+          <label>模型<input id="filter-model" maxlength="63"></label>
+          <label>状态<select id="filter-state"><option value="">全部</option><option value="queued">排队</option><option value="bound">运行</option><option value="completed">完成</option><option value="cancelled">取消</option><option value="partial">部分完成</option><option value="failed">失败</option></select></label>
+          <label>入队起始时间<input id="filter-from" type="datetime-local"></label>
+          <label>入队截止时间<input id="filter-until" type="datetime-local"></label>
+          <button class="secondary">筛选</button>
+        </form>
+        <div class="scroll" id="requests"></div><button id="requests-older" type="button" class="secondary" hidden>较早请求</button>
+      </article>
+      <article><div class="heading"><h2>模型用量</h2><button id="load-usage" type="button" class="secondary">按当前时间范围统计</button></div><p id="usage-range" class="muted"></p><div class="scroll" id="usage"></div></article>
       <div class="split"><article><h2>节点采样</h2><div class="scroll" id="hardware"></div></article>
       <article><h2>已记录的基准</h2><div id="benchmarks" class="stack"></div></article></div>
+      <article><h2>对象时间线</h2>
+        <form id="timeline-search" class="row"><label>对象 ID<input id="timeline-id" required maxlength="128"></label><button type="submit" class="secondary">查询</button></form>
+        <div class="scroll" id="timeline-events"></div>
+        <button id="timeline-older" type="button" class="secondary" hidden>较早记录</button>
+      </article>
     </section>
   </main>
 </body>

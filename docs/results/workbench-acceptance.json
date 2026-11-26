@@ -1,0 +1,15 @@
+{
+  "batch": "d442bd2c3df9a6073b2ff6c748538ae6",
+  "succeeded_instance": "3a6fa18daacd5513146bee3c12a70587",
+  "dropped_response_recovered": true,
+  "same_receipt": true,
+  "refused_only_retained": true,
+  "timeline": true,
+  "filtered_report_rendered": true,
+  "metrics_download": true,
+  "missing_sample_preserved": true,
+  "role_switch_cleared": true,
+  "browser_errors": [],
+  "fixture": "synthetic model manifest with isolated MySQL 8.4.13 and local Go HTTP API",
+  "browser": "Chrome headless via Playwright CLI 0.1.25"
+}

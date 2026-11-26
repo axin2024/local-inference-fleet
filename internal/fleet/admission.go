@@ -50,26 +50,57 @@ type Request struct {
 	Enqueued       time.Time  `json:"enqueued_at"`
 	Bound          *time.Time `json:"bound_at,omitempty"`
 	End            *time.Time `json:"ended_at,omitempty"`
+	Attempt        *Attempt   `json:"attempt,omitempty"`
+	QueueMS        *int64     `json:"queue_ms"`
+	ExecutionMS    *int64     `json:"execution_ms"`
+	GenerationMS   *int64     `json:"generation_ms"`
 	Replayed       bool       `json:"replayed,omitempty"`
 	inputDigest    string
 	reservedMemory int64
 }
 
-const requestColumns = `id,actor,dedupe_key,input_digest,model,requested_version,context_tokens,max_tokens,streaming,state,deadline,
-	route_revision,COALESCE(instance,''),COALESCE(pack,''),COALESCE(node,''),node_epoch,reserved_kv,first_token_ms,
-	generated_tokens,prompt_tokens,output_bytes,COALESCE(error_kind,''),enqueued_at,bound_at,ended_at`
+type Attempt struct {
+	Version   string  `json:"model_version"`
+	Execution string  `json:"execution"`
+	Engine    *string `json:"engine_ref"`
+}
+
+const requestSelect = `SELECT r.id,r.actor,r.dedupe_key,r.input_digest,r.model,r.requested_version,r.context_tokens,r.max_tokens,r.streaming,r.state,r.deadline,
+	r.route_revision,COALESCE(r.instance,''),COALESCE(r.pack,''),COALESCE(r.node,''),r.node_epoch,r.reserved_kv,r.first_token_ms,
+	r.generated_tokens,r.prompt_tokens,r.output_bytes,COALESCE(r.error_kind,''),r.enqueued_at,r.bound_at,r.ended_at,
+	COALESCE(a.model_version,''),COALESCE(a.execution,''),a.engine_ref FROM inference_requests r
+	LEFT JOIN inference_attempts a ON (a.tenant,a.request_id)=(r.tenant,r.id)`
 
 func scanRequest(row scanner) (Request, error) {
 	var result Request
+	var attempt Attempt
 	err := row.Scan(&result.ID, &result.Actor, &result.Key, &result.inputDigest, &result.Model, &result.Version, &result.Context,
 		&result.MaxTokens, &result.Streaming, &result.State, &result.Deadline, &result.Route, &result.Instance, &result.Pack,
 		&result.Node, &result.Epoch, &result.reservedMemory, &result.FirstMS, &result.Generated, &result.Prompt,
-		&result.OutputBytes, &result.Failure, &result.Enqueued, &result.Bound, &result.End)
+		&result.OutputBytes, &result.Failure, &result.Enqueued, &result.Bound, &result.End, &attempt.Version, &attempt.Execution, &attempt.Engine)
+	if attempt.Version != "" {
+		result.Attempt = &attempt
+	}
+	if result.Bound != nil {
+		queue := result.Bound.Sub(result.Enqueued).Milliseconds()
+		result.QueueMS = &queue
+		if result.End != nil {
+			elapsed := result.End.Sub(*result.Bound).Milliseconds()
+			result.ExecutionMS = &elapsed
+			if result.FirstMS != nil {
+				generation := max(elapsed-*result.FirstMS, 0)
+				result.GenerationMS = &generation
+			}
+		}
+	} else if result.End != nil {
+		queue := result.End.Sub(result.Enqueued).Milliseconds()
+		result.QueueMS = &queue
+	}
 	return result, missing(err)
 }
 
 func getRequest(ctx context.Context, q rowQueryer, tenant, id string) (Request, error) {
-	return scanRequest(q.QueryRowContext(ctx, "SELECT "+requestColumns+" FROM inference_requests WHERE tenant=? AND id=?", tenant, id))
+	return scanRequest(q.QueryRowContext(ctx, requestSelect+" WHERE r.tenant=? AND r.id=?", tenant, id))
 }
 
 func (s *Store) Request(ctx context.Context, i Identity, id string) (Request, error) {
@@ -100,8 +131,8 @@ func (s *Store) Enqueue(ctx context.Context, i Identity, x Submission) (Request,
 		if err != nil {
 			return Request{}, err
 		}
-		prior, err := scanRequest(tx.QueryRowContext(ctx, "SELECT "+requestColumns+` FROM inference_requests
-			WHERE tenant=? AND actor=? AND dedupe_key=?`, i.Tenant, i.Actor, x.Deduplication))
+		prior, err := scanRequest(tx.QueryRowContext(ctx, requestSelect+` WHERE r.tenant=? AND r.actor=? AND r.dedupe_key=?`,
+			i.Tenant, i.Actor, x.Deduplication))
 		if err == nil {
 			if prior.inputDigest != x.Digest {
 				return Request{}, fmt.Errorf("%w: request key reused with different input", ErrConflict)
@@ -168,7 +199,6 @@ func chooseWeight(weights []Weight, key string) string {
 type Assignment struct {
 	Request
 	ActualVersion string `json:"actual_version"`
-	QueueMS       int64  `json:"queue_ms"`
 	Endpoint      string `json:"-"`
 }
 
@@ -228,11 +258,16 @@ func (s *Store) Bind(ctx context.Context, i Identity, id string) (Assignment, er
 			if err != nil {
 				return Assignment{}, err
 			}
+			_, err = tx.ExecContext(ctx, `INSERT INTO inference_attempts(tenant,request_id,model_version,execution,engine_ref)
+				VALUES(?,?,?,?,?)`, i.Tenant, id, target.Version, target.Execution, target.Engine)
+			if err != nil {
+				return Assignment{}, err
+			}
 			result, err := getRequest(ctx, tx, i.Tenant, id)
 			if err != nil {
 				return Assignment{}, err
 			}
-			return Assignment{Request: result, ActualVersion: target.Version, QueueMS: result.Bound.Sub(result.Enqueued).Milliseconds(), Endpoint: target.Endpoint}, nil
+			return Assignment{Request: result, ActualVersion: target.Version, Endpoint: target.Endpoint}, nil
 		}
 		return Assignment{}, ErrCapacity
 	})
@@ -249,12 +284,13 @@ type target struct {
 	RAM        int64
 	VRAM       int64
 	Version    string
+	Engine     *string
 	Endpoint   string
 }
 
 func readyTargets(ctx context.Context, tx *sql.Tx, tenant, pack, requestID string) ([]target, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT p.id,p.node,p.node_epoch,p.execution,p.slots,p.used_slots,p.kv_per_token,
-		n.ram_bytes,n.vram_bytes,m.version,n.endpoint FROM instances p JOIN nodes n ON (n.tenant,n.id,n.epoch)=(p.tenant,p.node,p.node_epoch)
+		n.ram_bytes,n.vram_bytes,m.version,p.engine_ref,n.endpoint FROM instances p JOIN nodes n ON (n.tenant,n.id,n.epoch)=(p.tenant,p.node,p.node_epoch)
 		JOIN packs m ON (m.tenant,m.digest)=(p.tenant,p.pack) WHERE p.tenant=? AND p.pack=? AND p.state='ready'
 		AND n.retired=FALSE AND n.last_heartbeat>DATE_SUB(UTC_TIMESTAMP(6),INTERVAL ? SECOND)
 		ORDER BY p.used_slots ASC,SHA2(CONCAT(CONVERT(? USING ascii),p.id),256) LIMIT 256`, tenant, pack, int(HeartbeatTTL/time.Second), requestID)
@@ -265,7 +301,7 @@ func readyTargets(ctx context.Context, tx *sql.Tx, tenant, pack, requestID strin
 	result := make([]target, 0)
 	for rows.Next() {
 		var t target
-		if err := rows.Scan(&t.ID, &t.Node, &t.Epoch, &t.Execution, &t.Slots, &t.Active, &t.KVPerToken, &t.RAM, &t.VRAM, &t.Version, &t.Endpoint); err != nil {
+		if err := rows.Scan(&t.ID, &t.Node, &t.Epoch, &t.Execution, &t.Slots, &t.Active, &t.KVPerToken, &t.RAM, &t.VRAM, &t.Version, &t.Engine, &t.Endpoint); err != nil {
 			return nil, err
 		}
 		result = append(result, t)

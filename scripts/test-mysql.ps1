@@ -1,11 +1,12 @@
 param(
     [Parameter(Mandatory)][string]$MySQLBin,
-    [ValidateSet('Integration','Engine')][string]$Scenario = 'Integration',
+    [ValidateSet('Integration','Engine','Upgrade')][string]$Scenario = 'Integration',
     [string]$Model,
     [string]$Candidate,
     [string]$Engine,
     [string]$EngineVersion,
     [string]$Evidence,
+    [string]$Previous,
     [int]$Duration = 900
 )
 
@@ -33,6 +34,9 @@ $variables = @{
     MYSQL_PWD = $password
     FLEET_TEST_DSN = "fleet_test:$password@tcp(127.0.0.1:$port)/fleet_test"
 }
+if ($Scenario -eq 'Upgrade') {
+    $variables.FLEET_RESTORE_DSN = "fleet_test:$password@tcp(127.0.0.1:$port)/fleet_restore"
+}
 $original = @{}
 $process = $null
 foreach ($item in $variables.Keys) { $original[$item] = [Environment]::GetEnvironmentVariable($item, 'Process') }
@@ -45,6 +49,12 @@ CREATE DATABASE fleet_test CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin;
 CREATE USER 'fleet_test'@'127.0.0.1' IDENTIFIED BY '$password';
 GRANT ALL ON fleet_test.* TO 'fleet_test'@'127.0.0.1';
 "@ | Set-Content -LiteralPath $init -Encoding ascii
+    if ($Scenario -eq 'Upgrade') {
+        @'
+CREATE DATABASE fleet_restore CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin;
+GRANT ALL ON fleet_restore.* TO 'fleet_test'@'127.0.0.1';
+'@ | Add-Content -LiteralPath $init -Encoding ascii
+    }
     $process = Start-Process -FilePath $mysqld -ArgumentList ($argsForMySQL + @('--bind-address=127.0.0.1', "--port=$port", ('--init-file="{0}"' -f $init))) -PassThru -WindowStyle Hidden
     foreach ($item in $variables.Keys) { [Environment]::SetEnvironmentVariable($item, $variables[$item], 'Process') }
     $version = $null
@@ -54,7 +64,7 @@ GRANT ALL ON fleet_test.* TO 'fleet_test'@'127.0.0.1';
         if ($LASTEXITCODE -eq 0 -and $version) { break }
         Start-Sleep -Milliseconds 250
     }
-    if ($version -notmatch '^8\.4\.') { throw 'Expected MySQL 8.4' }
+    if (-not ($version -match '^8\.4\.')) { throw 'Could not reach the disposable MySQL 8.4 server' }
     Remove-Item -LiteralPath $init
     Write-Output "Disposable MySQL $version"
     Push-Location $project
@@ -62,13 +72,17 @@ GRANT ALL ON fleet_test.* TO 'fleet_test'@'127.0.0.1';
         if ($Scenario -eq 'Integration') {
             go test -count=1 -timeout 4m -v ./...
             if ($LASTEXITCODE -ne 0) { throw 'Fleet integration tests failed.' }
-        } else {
+        } elseif ($Scenario -eq 'Engine') {
             if (!$Engine -or !$Model -or !$Candidate -or !$EngineVersion -or !$Evidence) {
                 throw 'Engine scenario requires Engine, EngineVersion, Model, Candidate and Evidence.'
             }
             python (Join-Path $PSScriptRoot 'rehearsal.py') --fixture $fixture --engine $Engine --engine-version $EngineVersion `
                 --model $Model --candidate $Candidate --evidence $Evidence --duration $Duration
             if ($LASTEXITCODE -ne 0) { throw 'Fleet engine rehearsal failed.' }
+        } else {
+            if (!$Previous -or !$Evidence) { throw 'Upgrade scenario requires Previous and Evidence.' }
+            python (Join-Path $PSScriptRoot 'upgrade-rehearsal.py') --fixture $fixture --previous $Previous --mysql-bin $mysqlBinPath --evidence $Evidence
+            if ($LASTEXITCODE -ne 0) { throw 'Fleet upgrade and restore rehearsal failed.' }
         }
     } finally {
         Pop-Location
@@ -78,7 +92,10 @@ GRANT ALL ON fleet_test.* TO 'fleet_test'@'127.0.0.1';
     if ($process -and !$process.HasExited) {
         $env:MYSQL_PWD = $rootPassword
         & $mysqladmin @client --user=root --connect-timeout=2 shutdown 2>$null
-        if (!$process.WaitForExit(5000)) { Stop-Process -InputObject $process }
+        if (!$process.WaitForExit(5000)) {
+            Stop-Process -InputObject $process
+            if (!$process.WaitForExit(5000)) { throw 'Disposable MySQL did not terminate' }
+        }
     }
     foreach ($item in $original.Keys) { [Environment]::SetEnvironmentVariable($item, $original[$item], 'Process') }
     if (Test-Path -LiteralPath $fixture) {
