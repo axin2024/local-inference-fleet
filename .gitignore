@@ -4,3 +4,4 @@
 /.env
 *.exe
 *.test
+__pycache__/

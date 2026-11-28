@@ -1,6 +1,7 @@
 """Rehearse a previous released binary, schema migration, and independent database restore."""
 
 import argparse
+from datetime import datetime, timedelta, timezone
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -94,10 +95,11 @@ def run(args):
     thread.start()
     try:
         previous_version = cli(legacy, "version").decode()
-        check(re.fullmatch(r"v1\.0\.0 \([0-9a-f]{40}\)", previous_version) is not None, "expected the v1.0.0 release binary")
+        version = re.fullmatch(r"v1\.(0|1)\.0 \([0-9a-f]{40}\)", previous_version)
+        check(version is not None, "expected a v1.0.0 or v1.1.0 release binary")
         cli(legacy, "migrate")
         before_schema = sql("fleet_test", "SELECT version FROM schema_migrations")
-        check(before_schema == "2", "previous binary did not install schema 2")
+        check(int(before_schema) == 2 + int(version[1]), "previous binary installed an unexpected schema")
         env["FLEET_DISPATCH_KEY"] = cli(legacy, "secret").decode()
         admin, app, node = token("operator", "admin"), token("app", "application"), token("node-old", "node")
         source = root / "package"
@@ -136,14 +138,15 @@ def run(args):
         close_process(legacy_control)
         cli(current, "migrate")
         schema = sql("fleet_test", "SELECT version FROM schema_migrations")
-        check(schema == "3", "current schema migration incomplete")
+        check(schema == "4", "current schema migration incomplete")
         latest_control, origin = serve(current, registry, source_dsn)
 
         def verify(origin):
             historical = api(origin, "/api/requests/" + request_id, app)
             check(historical["id"] == before["id"] and historical["pack"] == pack and historical["instance"] == item["id"] and
                   historical["generated_tokens"] == before["generated_tokens"] and historical["state"] == "completed" and
-                  historical["attempt"] == {"model_version": "old", "execution": "cpu", "engine_ref": None}, "old request binding changed")
+                  historical["attempt"] == {"model_version": "old", "execution": "cpu",
+                                            "engine_ref": "fixture-engine" if version[1] == "1" else None}, "old request binding changed")
             check(api(origin, route_path, admin)["revision"] == 1, "old route revision changed")
             try:
                 api(origin, chat_path, app, chat, key)
@@ -155,7 +158,30 @@ def run(args):
             return historical
 
         verify(origin)
+        legacy_path = "/api/capacity/legacy-routes/upgrade-fixture"
+        preview = api(origin, legacy_path, admin, {"transfer_domain": "local"})
+        check(preview["legacy_request_count"] == 1 and not preview["conflicts"] and not preview["pending_request_count"],
+              f"migration preflight did not match the live records: {preview}")
+        adoption = api(origin, legacy_path, admin, {"transfer_domain": "local", "preview_sha256": preview["preview_sha256"]})
+        candidate = adoption["fixed_pools"][0]
+        pool = candidate["configuration"]
+        check(pool["max_replicas"] == pool["min_replicas"] == 1 and candidate["verified_instances"] == [item["id"]],
+              "fixed pool did not reuse the verified legacy instance")
+        api(origin, "/api/capacity/classes/standard", admin, {"service_class_rev": 0, "enabled": True,
+            "priority": "interactive", "max_queue_ms": 3000, "target_ttft_ms": 1000, "input_budget": 4096,
+            "output_budget": 256, "transfer_domain": "local", "applications": ["app"], "pools": [pool["pool"]], "fallbacks": []})
+        start = datetime.now(timezone.utc)
+        reservation = api(origin, "/inference/reservations", app, {"service_class": "standard", "model": "upgrade-fixture",
+            "input_tokens": 128, "max_output_tokens": 8, "deadline": (start + timedelta(seconds=35)).isoformat(),
+            "allowed_fallbacks": []}, {"Idempotency-Key": "resume-after-first-write"})
+        reservation_path = "/inference/reservations/" + reservation["reservation_id"]
         close_process(latest_control)
+        recovered_control, recovered_origin = serve(current, registry, source_dsn)
+        check(api(recovered_origin, reservation_path, app)["state"] == "reserved", "orphaned reservation was lost after restart")
+        cancelled = api(recovered_origin, reservation_path + "/cancel", app, {})
+        check(cancelled["state"] == "cancelled" and not cancelled.get("usage"), "queued cancellation should release with no usage")
+        verify(recovered_origin)
+        close_process(recovered_control)
         backup = root / "fleet.sql"
         with backup.open("wb") as sql_dump:
             subprocess.run([str(dump), *sql_options, "--single-transaction", "--hex-blob", "--no-tablespaces", "fleet_test"],
@@ -168,6 +194,11 @@ def run(args):
         check(copied.read_bytes() == weight, "restored registry hash changed")
         _, restored_origin = serve(current, restored_registry, restore_dsn)
         verify(restored_origin)
+        check(api(restored_origin, reservation_path, app) == cancelled, "restored reservation receipt differs from original")
+        plan = api(restored_origin, "/api/capacity/plan", admin, {"pool": pool["pool"], "fixed_replicas": 1, "elastic_maximum": 1,
+            "from": start.isoformat(), "until": (start + timedelta(minutes=1)).isoformat()})
+        check(len(plan["samples"]) == 1 and plan["fixed"]["cancelled"] == plan["elastic"]["cancelled"] == 1,
+              "planning could not replay a recovered cancellation")
         count = sql("fleet_restore", "SELECT COUNT(*) FROM inference_requests")
         attempts = sql("fleet_restore", "SELECT COUNT(*) FROM inference_attempts")
         check(count == attempts == "1" and engine.invocations == 1, "migration or recovery caused duplicate dispatch")
@@ -176,7 +207,15 @@ def run(args):
                   "restored_schema": int(sql("fleet_restore", "SELECT version FROM schema_migrations")),
                   "request_id": request_id, "instance_id": item["id"], "pack": pack, "route_revision": 1,
                   "restored_model_sha256": hashlib.sha256(weight).hexdigest(), "restored_requests": int(count),
-                  "restored_attempts": int(attempts), "dispatch_count": engine.invocations, "backend": "local recorded HTTP fixture"}
+                  "restored_attempts": int(attempts), "dispatch_count": engine.invocations, "backend": "local recorded HTTP fixture",
+                  "preflight": preview, "recovered_reservation": cancelled, "replay_trace_sha256": plan["trace_sha256"]}
+        browser_script = os.getenv("FLEET_TEST_BROWSER_SCRIPT")
+        if browser_script:
+            browser_result = subprocess.run(["node", browser_script], capture_output=True, text=True, check=True, timeout=80,
+                env=os.environ | {"FLEET_BROWSER_ORIGIN": restored_origin, "FLEET_BROWSER_ADMIN": admin, "FLEET_BROWSER_APP": app,
+                    "FLEET_BROWSER_POOL": pool["pool"], "FLEET_BROWSER_FROM": start.isoformat(),
+                    "FLEET_BROWSER_UNTIL": (start + timedelta(minutes=1)).isoformat(), "FLEET_BROWSER_RESERVATION": reservation_path.rsplit("/", 1)[1]})
+            result["browser"] = json.loads(browser_result.stdout)
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
         print(json.dumps(result, indent=2))

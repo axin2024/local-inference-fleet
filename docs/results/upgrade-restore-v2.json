@@ -1,0 +1,96 @@
+{
+  "previous_binary": "v1.1.0 (cc2c9b1be749fb82272807da67497bb092e101e2)",
+  "mysql": "8.4.13",
+  "before_schema": 3,
+  "after_schema": 4,
+  "restored_schema": 4,
+  "request_id": "d5844e2c20b1a79afe87410e30e59a8e",
+  "instance_id": "3b432f9168123f9af3787a5c74639923",
+  "pack": "be3e3a29020573d729cd002dee83ff2041e4b6ee385cbe367643f9ec8395b5c7",
+  "route_revision": 1,
+  "restored_model_sha256": "cecac742d0e4c94798fceaa79d8da4e2e5df56a83752d5668906f23c2f875d96",
+  "restored_requests": 1,
+  "restored_attempts": 1,
+  "dispatch_count": 1,
+  "backend": "local recorded HTTP fixture",
+  "preflight": {
+    "legacy_route": {
+      "model": "upgrade-fixture",
+      "revision": 1,
+      "weights": [
+        {
+          "pack": "be3e3a29020573d729cd002dee83ff2041e4b6ee385cbe367643f9ec8395b5c7",
+          "percent": 100
+        }
+      ],
+      "actor": "operator",
+      "created_at": "2026-11-28T02:59:02.705151Z"
+    },
+    "fixed_pools": [
+      {
+        "configuration": {
+          "pool": "legacy-ee2c71fb385ed4ee384fcd60",
+          "revision": 1,
+          "pack": "be3e3a29020573d729cd002dee83ff2041e4b6ee385cbe367643f9ec8395b5c7",
+          "model": "upgrade-fixture",
+          "engine": "fixture-engine",
+          "transfer_domain": "local",
+          "nodes": [
+            "node-old"
+          ],
+          "allow_cpu": true,
+          "min_replicas": 1,
+          "max_replicas": 1,
+          "window_ms": 2000,
+          "cooldown_ms": 6000,
+          "max_context": 256,
+          "slots_per_replica": 1,
+          "tariff": {
+            "revision": 1,
+            "input_micros_per_million": 0,
+            "output_micros_per_million": 0
+          }
+        },
+        "legacy_percent": 100,
+        "verified_instances": [
+          "3b432f9168123f9af3787a5c74639923"
+        ]
+      }
+    ],
+    "conflicts": [],
+    "legacy_request_count": 1,
+    "pending_request_count": 0,
+    "pending_request_ids": [],
+    "preview_sha256": "72da2a372e6bcecd81d5840706a3704155ea81d5c35977068b408e0be661979e"
+  },
+  "recovered_reservation": {
+    "reservation_id": "bf1e82e861dc79dccf3f189652c9986b",
+    "actor": "app",
+    "service_class": "standard",
+    "service_class_rev": 1,
+    "pool": "legacy-ee2c71fb385ed4ee384fcd60",
+    "pool_revision": 1,
+    "model": "upgrade-fixture",
+    "task": "chat",
+    "input_tokens": 128,
+    "max_output_tokens": 8,
+    "state": "cancelled",
+    "queue_reason": "cancelled-before-dispatch",
+    "primary_queue_deadline": "2026-11-28T02:59:09.187737Z",
+    "expires_at": "2026-11-28T02:59:41.185343Z",
+    "created_at": "2026-11-28T02:59:06.189511Z",
+    "released_at": "2026-11-28T02:59:07.033014Z"
+  },
+  "replay_trace_sha256": "3354f3dedc44cd0c8d50e85f1c2edf0f3083a7c64ec0b0755fe2645f8ab1d2ee",
+  "browser": {
+    "checks": [
+      "pool-listed",
+      "planner-compares-same-window",
+      "plan-download",
+      "reservation-detail",
+      "application-role-clears-operations"
+    ],
+    "chromium": "158.0.8127.36",
+    "trace_sha256": "d17ecb9f4fdb63d2ddd1762f00c128e45b19d99d63157cc0536b53d3fe67081f"
+  }
+}

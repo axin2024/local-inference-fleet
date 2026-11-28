@@ -155,6 +155,7 @@ func (s *Server) Handler() http.Handler {
 	})))
 	mux.HandleFunc("GET /api/node/packs/{pack}", s.auth(s.nodePack))
 	mux.HandleFunc("GET /api/node/packs/{pack}/files/{file}", s.auth(s.nodeFile))
+	s.capacityRoutes(mux)
 	mux.HandleFunc("POST /v1/chat/completions", s.auth(s.infer))
 	return secureHeaders(mux)
 }
@@ -308,7 +309,7 @@ func problem(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusUnprocessableEntity, "invalid-input", err.Error())
 	case errors.Is(err, fleet.ErrConflict):
 		writeError(w, http.StatusConflict, "state-changed", err.Error())
-	case errors.Is(err, fleet.ErrCapacity):
+	case errors.Is(err, fleet.ErrCapacity), errors.Is(err, fleet.ErrAdmissionDeadline):
 		w.Header().Set("Retry-After", "1")
 		writeError(w, http.StatusTooManyRequests, "capacity", err.Error())
 	case errors.Is(err, fleet.ErrUnavailable):

@@ -15,6 +15,7 @@
       <button type="button" data-tab="release">发布</button>
       <button type="button" data-tab="inference">推理</button>
       <button type="button" data-tab="operations">计量</button>
+      <button type="button" data-tab="capacity">容量</button>
     </nav>
     <span id="scope" class="scope">未连接</span>
   </aside>
@@ -76,6 +77,8 @@
       <div class="split">
         <article><h2>发送请求</h2><form id="prompt-form" class="stack">
           <div class="row"><label>模型<input id="infer-model" required></label><label>固定版本<input id="infer-version"></label></div>
+          <div class="row"><label>服务等级<input id="infer-class" maxlength="63" placeholder="留空使用模型路由"></label>
+          <label>允许替代模型<input id="infer-fallbacks" placeholder="多个模型用逗号分隔"></label></div>
           <label>输入<textarea id="prompt" rows="6" required></textarea></label>
           <div class="row"><label>生成上限<input id="max-tokens" type="number" min="1" max="8192" value="128" required></label>
           <label>超时毫秒<input id="infer-timeout" type="number" min="2000" max="180000" step="1" value="30000" required></label>
@@ -85,8 +88,54 @@
         <article><h2>返回内容</h2><p id="result-meta" class="muted"></p><pre id="result"></pre>
           <form id="inspect-request" class="row"><label>请求 ID<input id="inspect-request-id" required pattern="[a-f0-9]{32}"></label><button type="submit" class="secondary">查询回执</button></form>
           <pre id="request-receipt" hidden></pre>
+          <form id="infer-inspect-reservation" class="row"><label>预留 ID<input id="infer-reservation-id" required pattern="[a-f0-9]{32}"></label><button class="secondary">查看预留</button></form>
+          <pre id="infer-reservation-receipt" hidden></pre>
         </article>
       </div>
+    </section>
+    <section id="capacity" class="tab" hidden>
+      <article>
+        <div class="heading"><h2>资源池与服务等级</h2><button id="capacity-refresh" type="button" class="secondary">刷新</button></div>
+        <p id="capacity-outstanding" class="muted"></p>
+        <div id="capacity-pools" class="scroll"></div><div id="capacity-classes" class="scroll"></div>
+      </article>
+      <article><h2>性能画像</h2><div id="capacity-profiles" class="scroll"></div></article>
+      <article><h2>排队与用量</h2><div id="capacity-reservations" class="scroll"></div>
+        <form id="capacity-reservation-search" class="row"><label>预留 ID<input id="capacity-reservation-id" required pattern="[a-f0-9]{32}"></label><button class="secondary">查询详情</button></form>
+        <pre id="capacity-reservation" hidden></pre>
+      </article>
+      <article><h2>扩缩容记录</h2><div id="capacity-actions" class="scroll"></div><div id="capacity-windows" class="scroll"></div></article>
+      <div class="split">
+        <article><h2>公平调度窗口</h2><div id="capacity-fair" class="scroll"></div></article>
+        <article><h2>替代评估</h2><div id="capacity-evaluations" class="scroll"></div></article>
+      </div>
+      <article>
+        <h2>历史负载试算</h2>
+        <form id="capacity-plan" class="stack">
+          <div class="row"><label>资源池<select id="plan-pool" required></select></label>
+          <label>固定副本数<input id="plan-fixed" type="number" min="1" max="32" value="1" required></label>
+          <label>弹性副本上限<input id="plan-maximum" type="number" min="1" max="32" value="2" required></label></div>
+          <div class="row"><label>开始<input id="plan-from" type="datetime-local" required></label>
+          <label>结束<input id="plan-until" type="datetime-local" required></label></div>
+          <div class="row"><button>比较两种策略</button><button id="export-plan" type="button" class="secondary" hidden>下载试算底稿</button></div>
+        </form>
+        <p id="plan-meta" class="muted"></p><div id="plan-result" class="scroll"></div><div id="plan-actions" class="scroll"></div>
+      </article>
+      <article><h2>容量配置</h2>
+        <form id="capacity-config" class="stack">
+          <div class="row"><label>配置类型<select id="capacity-type"><option value="pools">资源池</option><option value="classes">服务等级</option><option value="profiles">性能画像</option><option value="evaluations">替代评估</option></select></label>
+          <label id="capacity-name-label">名称<input id="capacity-name" maxlength="63" required></label>
+          <button id="capacity-load-config" type="button" class="secondary">读取当前配置</button></div>
+          <label>配置内容（JSON）<textarea id="capacity-body" rows="10" required spellcheck="false"></textarea></label>
+          <button id="capacity-save">提交配置</button>
+        </form>
+      </article>
+      <article><h2>旧路由迁移</h2>
+        <form id="legacy-preview" class="row"><label>模型<input id="legacy-model" required maxlength="63"></label>
+          <label>传输域<input id="legacy-domain" required value="local" maxlength="63"></label>
+          <button class="secondary">对照固定池</button><button id="legacy-adopt" type="button" hidden>采用预览映射</button></form>
+        <pre id="legacy-result" hidden></pre>
+      </article>
     </section>
     <section id="operations" class="tab" hidden>
       <article><div class="heading"><h2>请求计量</h2><div class="row"><button id="refresh-metrics" type="button" class="secondary">刷新</button><button id="export-metrics" type="button" class="secondary">下载数据</button></div></div>

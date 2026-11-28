@@ -26,13 +26,14 @@ import (
 var migrations embed.FS
 
 var (
-	ErrMissing     = errors.New("object not found")
-	ErrDenied      = errors.New("permission denied")
-	ErrConflict    = errors.New("object state changed")
-	ErrInvalid     = errors.New("invalid input")
-	ErrCapacity    = errors.New("capacity unavailable")
-	ErrUnavailable = errors.New("no healthy instance for this version")
-	ErrContext     = errors.New("requested context exceeds model capability")
+	ErrMissing           = errors.New("object not found")
+	ErrDenied            = errors.New("permission denied")
+	ErrConflict          = errors.New("object state changed")
+	ErrInvalid           = errors.New("invalid input")
+	ErrCapacity          = errors.New("capacity unavailable")
+	ErrUnavailable       = errors.New("no healthy instance for this version")
+	ErrContext           = errors.New("requested context exceeds model capability")
+	ErrAdmissionDeadline = errors.New("admission window elapsed")
 )
 
 type Store struct{ db *sql.DB }
@@ -101,7 +102,7 @@ func (s *Store) Close() error { return s.db.Close() }
 
 func (s *Store) Ready(ctx context.Context) error {
 	var value int
-	return s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM inference_attempts WHERE request_id=''").Scan(&value)
+	return s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM inference_reservations WHERE id=''").Scan(&value)
 }
 
 type Identity struct {

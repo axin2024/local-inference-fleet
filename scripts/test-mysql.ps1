@@ -1,13 +1,19 @@
 param(
     [Parameter(Mandatory)][string]$MySQLBin,
-    [ValidateSet('Integration','Engine','Upgrade')][string]$Scenario = 'Integration',
+    [ValidateSet('Integration','Engine','Capacity','Upgrade')][string]$Scenario = 'Integration',
     [string]$Model,
     [string]$Candidate,
     [string]$Engine,
     [string]$EngineVersion,
     [string]$Evidence,
     [string]$Previous,
-    [int]$Duration = 900
+    [int]$Duration = 900,
+    [int]$Warmup = 180,
+    [int]$Repeat = 3,
+    [string]$Device = 'Local CPU',
+    [ValidateSet('fixed','elastic')][string]$Policy,
+    [int]$OutageAt = 0,
+    [switch]$Quality
 )
 
 $ErrorActionPreference = 'Stop'
@@ -72,12 +78,21 @@ GRANT ALL ON fleet_restore.* TO 'fleet_test'@'127.0.0.1';
         if ($Scenario -eq 'Integration') {
             go test -count=1 -timeout 4m -v ./...
             if ($LASTEXITCODE -ne 0) { throw 'Fleet integration tests failed.' }
-        } elseif ($Scenario -eq 'Engine') {
+        } elseif ($Scenario -in 'Engine','Capacity') {
             if (!$Engine -or !$Model -or !$Candidate -or !$EngineVersion -or !$Evidence) {
                 throw 'Engine scenario requires Engine, EngineVersion, Model, Candidate and Evidence.'
             }
-            python (Join-Path $PSScriptRoot 'rehearsal.py') --fixture $fixture --engine $Engine --engine-version $EngineVersion `
-                --model $Model --candidate $Candidate --evidence $Evidence --duration $Duration
+            $runner = 'rehearsal.py'
+            $options = @()
+            if ($Scenario -eq 'Capacity') {
+                $runner = 'capacity-rehearsal.py'
+                $options = @('--warmup', $Warmup, '--repeat', $Repeat, '--device', $Device)
+                if ($Policy) { $options += @('--policy', $Policy) }
+                if ($OutageAt) { $options += @('--outage-at', $OutageAt) }
+                if ($Quality) { $options += '--quality' }
+            }
+            python (Join-Path $PSScriptRoot $runner) --fixture $fixture --engine $Engine --engine-version $EngineVersion `
+                --model $Model --candidate $Candidate --evidence $Evidence --duration $Duration @options
             if ($LASTEXITCODE -ne 0) { throw 'Fleet engine rehearsal failed.' }
         } else {
             if (!$Previous -or !$Evidence) { throw 'Upgrade scenario requires Previous and Evidence.' }

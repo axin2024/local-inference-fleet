@@ -36,6 +36,11 @@ type Chat struct {
 	StreamOptions  *StreamOptions  `json:"stream_options,omitempty"`
 }
 
+type engineChat struct {
+	Chat
+	TimingsPerToken bool `json:"timings_per_token,omitempty"`
+}
+
 type ResponseFormat struct {
 	Type string `json:"type"`
 }
@@ -98,15 +103,26 @@ func (s *Server) infer(w http.ResponseWriter, r *http.Request, i fleet.Identity)
 		problem(w, fleet.ErrInvalid)
 		return
 	}
-	digest := warehouse.Digest(fmt.Appendf(append(bytes.Clone(body), 0), "%s\x00%d", version, limit))
-	entry, err := s.store.Enqueue(r.Context(), i, fleet.Submission{Deduplication: key, Digest: digest, Model: chat.Model,
-		Version: version, Context: estimate, MaxTokens: chat.MaxTokens, Streaming: chat.Stream, Timeout: time.Duration(limit) * time.Millisecond})
+	reservation := r.Header.Get("X-Fleet-Reservation")
+	submission := fleet.Submission{Deduplication: key, Model: chat.Model,
+		Version: version, Context: estimate, MaxTokens: chat.MaxTokens, Streaming: chat.Stream, Timeout: time.Duration(limit) * time.Millisecond}
+	var entry fleet.Request
+	if reservation == "" {
+		submission.Digest = warehouse.Digest(fmt.Appendf(append(bytes.Clone(body), 0), "%s\x00%d", version, limit))
+		entry, err = s.store.Enqueue(r.Context(), i, submission)
+	} else {
+		submission.Digest = warehouse.Digest(body)
+		entry, err = s.store.AttachReservation(r.Context(), i, reservation, submission)
+	}
 	if err != nil {
 		problem(w, err)
 		return
 	}
 	w.Header().Set("X-Request-ID", key)
 	w.Header().Set("X-Fleet-Request", entry.ID)
+	if reservation != "" {
+		w.Header().Set("X-Fleet-Reservation", reservation)
+	}
 	if entry.Replayed {
 		// Outputs are deliberately not stored. Reuse the existing request record without redispatch.
 		writeJSON(w, http.StatusConflict, map[string]any{"error": map[string]string{"type": "already-recorded",
@@ -130,11 +146,33 @@ func (s *Server) infer(w http.ResponseWriter, r *http.Request, i fleet.Identity)
 		}
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			done.Failure = "admission-timeout"
+			if reservation != "" {
+				problem(w, fmt.Errorf("%w: deadline elapsed before dispatch", fleet.ErrAdmissionDeadline))
+				return
+			}
 			writeError(w, http.StatusGatewayTimeout, done.Failure, "The request deadline elapsed in the admission queue.")
 			return
 		}
+		if errors.Is(err, fleet.ErrAdmissionDeadline) {
+			done.Failure = "primary-queue-timeout"
+		}
 		problem(w, err)
 		return
+	}
+	if capacity := assignment.Capacity; capacity != nil {
+		w.Header().Set("X-Fleet-Actual-Model", capacity.Model)
+		w.Header().Set("X-Fleet-Pool", capacity.Pool)
+		w.Header().Set("X-Fleet-Scheduling-Reason", capacity.Reason)
+		w.Header().Set("X-Fleet-Tariff-Revision", strconv.FormatUint(capacity.Tariff.Revision, 10))
+		if capacity.Evaluation != "" {
+			w.Header().Set("X-Fleet-Evaluation", capacity.Evaluation)
+		}
+		chat.Model = capacity.Model
+		body, err = json.Marshal(engineChat{Chat: chat, TimingsPerToken: chat.Stream})
+		if err != nil {
+			problem(w, err)
+			return
+		}
 	}
 	start := time.Now()
 	permit := engine.Permit{Tenant: i.Tenant, Node: assignment.Node, Epoch: *assignment.Epoch,
@@ -171,14 +209,20 @@ func (s *Server) infer(w http.ResponseWriter, r *http.Request, i fleet.Identity)
 	w.Header().Set("X-Fleet-Node", assignment.Node)
 	w.Header().Set("X-Fleet-Model-Version", assignment.ActualVersion)
 	w.Header().Set("X-Fleet-Pack", assignment.Pack)
-	w.Header().Set("X-Fleet-Route-Revision", strconv.FormatUint(*assignment.Route, 10))
+	if assignment.Route != nil {
+		w.Header().Set("X-Fleet-Route-Revision", strconv.FormatUint(*assignment.Route, 10))
+	}
 	w.Header().Set("X-Fleet-Queue-Ms", strconv.FormatInt(*assignment.QueueMS, 10))
 	if assignment.Attempt.Engine != nil {
 		w.Header().Set("X-Fleet-Engine", *assignment.Attempt.Engine)
 	}
 	if chat.Stream {
-		done = relayStream(ctx, w, response, entry.ID, start, func(ms int64) {
-			_ = s.store.MarkFirstToken(ctx, i.Tenant, entry.ID, ms)
+		done = relayStream(ctx, w, response, entry.ID, start, func(progress fleet.Completion) {
+			if assignment.Capacity == nil {
+				_ = s.store.MarkFirstToken(ctx, i.Tenant, entry.ID, *progress.FirstMS)
+				return
+			}
+			_ = s.store.RecordStreamUsage(ctx, i.Tenant, entry.ID, progress)
 		})
 		return
 	}
@@ -212,9 +256,14 @@ type chunk struct {
 		Message content `json:"message"`
 	} `json:"choices"`
 	Usage *struct {
-		Input  int64 `json:"prompt_tokens"`
-		Output int64 `json:"completion_tokens"`
+		Input  *int64 `json:"prompt_tokens"`
+		Output *int64 `json:"completion_tokens"`
 	} `json:"usage"`
+	Timings *struct {
+		Prompt    *int64 `json:"prompt_n"`
+		Cache     *int64 `json:"cache_n"`
+		Generated *int64 `json:"predicted_n"`
+	} `json:"timings"`
 }
 
 func relayJSON(ctx context.Context, w http.ResponseWriter, response *http.Response) fleet.Completion {
@@ -248,7 +297,7 @@ func writeEngineFailure(w http.ResponseWriter, kind, message string) {
 	}
 }
 
-func relayStream(ctx context.Context, w http.ResponseWriter, res *http.Response, id string, started time.Time, firstToken func(int64)) fleet.Completion {
+func relayStream(ctx context.Context, w http.ResponseWriter, res *http.Response, id string, started time.Time, checkpoint func(fleet.Completion)) fleet.Completion {
 	done := fleet.Completion{State: "failed", Failure: "engine-stream-interrupted"}
 	if media, _, _ := strings.Cut(res.Header.Get("Content-Type"), ";"); media != "text/event-stream" {
 		writeError(w, http.StatusBadGateway, "invalid-engine-output", "The bound engine did not return an event stream.")
@@ -264,6 +313,8 @@ func relayStream(ctx context.Context, w http.ResponseWriter, res *http.Response,
 	scanner.Buffer(make([]byte, 4096), 256<<10)
 	count := int64(0)
 	done.OutputBytes = &count
+	var lastCheckpoint time.Time
+	var savedTokens int64
 	for scanner.Scan() {
 		data, ok := strings.CutPrefix(scanner.Text(), "data:")
 		if !ok {
@@ -284,12 +335,19 @@ func relayStream(ctx context.Context, w http.ResponseWriter, res *http.Response,
 				if count > 0 && done.FirstMS == nil {
 					millis := time.Since(started).Milliseconds()
 					done.FirstMS = &millis
-					firstToken(millis)
 				}
 			}
 		}
 		if _, err := fmt.Fprintf(w, "data: %s\n\n", data); err != nil || flush.Flush() != nil {
 			return interrupted(ctx, done, "client-disconnected")
+		}
+		if done.FirstMS != nil && (lastCheckpoint.IsZero() || (done.Generated != nil &&
+			*done.Generated > savedTokens && (*done.Generated-savedTokens >= 10 || time.Since(lastCheckpoint) >= 250*time.Millisecond))) {
+			checkpoint(done)
+			lastCheckpoint = time.Now()
+			if done.Generated != nil {
+				savedTokens = *done.Generated
+			}
 		}
 		if terminal {
 			done.State, done.Failure = "completed", ""
@@ -305,8 +363,19 @@ func relayStream(ctx context.Context, w http.ResponseWriter, res *http.Response,
 }
 
 func (c chunk) updateUsage(done *fleet.Completion) {
-	if c.Usage != nil && c.Usage.Input >= 0 && c.Usage.Output >= 0 && c.Usage.Input <= 1<<20 && c.Usage.Output <= 1<<20 {
-		done.Prompt, done.Generated = &c.Usage.Input, &c.Usage.Output
+	within := func(n *int64) bool { return n != nil && *n >= 0 && *n <= 1<<20 }
+	if c.Usage != nil && within(c.Usage.Input) && within(c.Usage.Output) {
+		done.Prompt, done.Generated, done.UsageSource = c.Usage.Input, c.Usage.Output, "engine"
+		return
+	}
+	t := c.Timings
+	if done.UsageSource == "engine" || t == nil || !within(t.Prompt) || !within(t.Cache) || !within(t.Generated) ||
+		(done.Generated != nil && *t.Generated < *done.Generated) {
+		return
+	}
+	prompt := *t.Prompt + *t.Cache
+	if prompt <= 1<<20 {
+		done.Prompt, done.Generated, done.UsageSource = &prompt, t.Generated, "engine-stream"
 	}
 }
 

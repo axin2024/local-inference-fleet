@@ -221,6 +221,7 @@ func (a *Agent) execute(parent context.Context, work fleet.Instance) {
 		}
 		millis, err = a.pool.Load(ctx, work.ID, entry, work.Execution, pack.Manifest)
 		if err != nil {
+			a.logger.Warn("engine startup probe failed", "instance", work.ID, "error", err)
 			a.fail(parent, work, fleet.PhaseReport{Failure: "engine-probe-failed"})
 			return
 		}

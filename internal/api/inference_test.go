@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/axin2024/local-inference-fleet/internal/fleet"
 )
 
 func TestInterruptedStreamRetainsBoundOutput(t *testing.T) {
@@ -17,7 +19,7 @@ func TestInterruptedStreamRetainsBoundOutput(t *testing.T) {
 		Body:   io.NopCloser(strings.NewReader(`data: {"choices":[{"delta":{"content":"partial"}}]}` + "\n\n")),
 	}
 	firstTokens := 0
-	result := relayStream(context.Background(), w, res, "request-123", time.Now(), func(int64) { firstTokens++ })
+	result := relayStream(context.Background(), w, res, "request-123", time.Now(), func(fleet.Completion) { firstTokens++ })
 	if result.State != "partial" || result.Failure != "engine-stream-interrupted" || result.FirstMS == nil ||
 		result.OutputBytes == nil || *result.OutputBytes != 7 || firstTokens != 1 {
 		t.Fatalf("incomplete stream receipt: %+v, first token calls %d", result, firstTokens)

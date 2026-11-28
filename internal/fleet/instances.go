@@ -284,9 +284,10 @@ func (s *Store) Report(ctx context.Context, i Identity, id string, r PhaseReport
 		}
 		result, err := tx.ExecContext(ctx, `UPDATE instances SET probe_ms=COALESCE(?,probe_ms),
 			bytes_reused=IF(state='fetching',?,bytes_reused),bytes_fetched=IF(state='fetching',?,bytes_fetched),disk_shortfall_bytes=?,
-			engine_ref=COALESCE(NULLIF(CONVERT(? USING ascii),_ascii''),engine_ref),failure=NULLIF(?,''),state=?
+			engine_ref=COALESCE(NULLIF(CONVERT(? USING ascii),_ascii''),engine_ref),failure=NULLIF(?,''),
+			ready_at=IF(?='ready',UTC_TIMESTAMP(6),ready_at),state=?
 			WHERE tenant=? AND node=? AND node_epoch=? AND id=? AND state=? AND (? <> 'evicted' OR used_slots=0)`,
-			r.ProbeMS, r.Reused, r.Fetched, r.DiskShortfall, r.Engine, r.Failure, r.To, i.Tenant, i.Actor, r.Epoch, id, r.From, r.To)
+			r.ProbeMS, r.Reused, r.Fetched, r.DiskShortfall, r.Engine, r.Failure, r.To, r.To, i.Tenant, i.Actor, r.Epoch, id, r.From, r.To)
 		if change := oneChange(result, err); change != nil {
 			if !errors.Is(change, ErrConflict) {
 				return false, change

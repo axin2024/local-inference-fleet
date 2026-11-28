@@ -8,6 +8,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -43,6 +44,7 @@ func run(ctx context.Context, args []string) error {
 	if len(args) == 0 || args[0] == "help" || args[0] == "--help" {
 		fmt.Println(`Local Inference Fleet
   migrate [-steps 1]           Apply the MySQL schema.
+  fair-group -file config.json Configure weighted admission as a platform operator.
   provision [options]          Create scoped bearer credentials.
   node-key [options]            Derive the dispatch secret for one node.
   secret                        Generate a random 32-byte hexadecimal secret.
@@ -88,6 +90,8 @@ func run(ctx context.Context, args []string) error {
 		return fleet.Migrate(os.Getenv("FLEET_MYSQL_DSN"), *steps)
 	case "provision":
 		return provision(ctx, args)
+	case "fair-group":
+		return fairGroup(ctx, args)
 	case "manifest":
 		return manifest(ctx, args)
 	case "import":
@@ -109,6 +113,38 @@ func parse(flags *flag.FlagSet, args []string) error {
 		return errors.New("unexpected positional arguments")
 	}
 	return nil
+}
+
+func fairGroup(ctx context.Context, args []string) error {
+	flags := flag.NewFlagSet("fair-group", flag.ContinueOnError)
+	path := flags.String("file", "", "JSON configuration for one fairness group")
+	if err := parse(flags, args); err != nil {
+		return err
+	}
+	file, err := os.Open(*path)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() || info.Size() > 32<<10 {
+		return fleet.ErrInvalid
+	}
+	var input fleet.FairGroup
+	decoder := json.NewDecoder(file)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&input); err != nil || !errors.Is(decoder.Decode(new(any)), io.EOF) {
+		return fleet.ErrInvalid
+	}
+	store, err := fleet.Open(ctx, os.Getenv("FLEET_MYSQL_DSN"))
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+	return store.ConfigureFairGroup(ctx, input)
 }
 
 func provision(ctx context.Context, args []string) error {
@@ -257,6 +293,22 @@ func serve(ctx context.Context, args []string) error {
 				ops, complete := context.WithTimeout(background, 10*time.Second)
 				if err := store.ReapExpired(ops); err != nil && ops.Err() == nil {
 					slog.Warn("could not reconcile expired inference requests")
+				}
+				complete()
+			}
+		}
+	}()
+	go func() {
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-background.Done():
+				return
+			case at := <-ticker.C:
+				ops, complete := context.WithTimeout(background, 4*time.Second)
+				if err := store.ReconcilePools(ops, at.Truncate(time.Second)); err != nil && ops.Err() == nil {
+					slog.Warn("could not reconcile capacity pools", "error", err)
 				}
 				complete()
 			}

@@ -21,6 +21,9 @@ let pendingBatch;
 let pendingRoute;
 let lastBatch;
 let batchRetries = new Map();
+let capacityView;
+let lastPlan;
+let legacyPreview;
 
 function notice(message, level = '') {
   const target = byId('notice');
@@ -42,6 +45,7 @@ async function request(path, options = {}) {
     session.signal.throwIfAborted();
     const error = new Error(payload.error?.message ?? payload.message ?? ('HTTP ' + response.status));
     error.status = response.status;
+    error.receipt = payload.reservation_id ? payload : undefined;
     throw error;
   }
   return response;
@@ -165,6 +169,101 @@ async function metrics() {
   ]));
 }
 
+async function capacity() {
+  const [record, fair] = await Promise.all([json('/api/capacity'), json('/api/capacity/fair-windows')]);
+  capacityView = record;
+  set('capacity-outstanding', '未释放的预留 ' + record.outstanding_reservations);
+  options('plan-pool', record.pools.map((p) => [p.pool + ' / ' + p.model, p.pool]));
+  table('capacity-pools', ['池 / 修订', '模型', '当前副本范围', '每副本槽位', '引擎', '传输域'], record.pools.map((p) => [
+    p.pool + ' / ' + p.revision, p.model, p.min_replicas + '–' + p.max_replicas, p.slots_per_replica, p.engine, p.transfer_domain,
+  ]));
+  table('capacity-classes', ['等级 / 修订', '状态', '优先级', '队列 / 首字目标 ms', '预留预算（输入 / 输出）', '应用', '允许替代'], record.service_classes.map((c) => [
+    c.service_class + ' / ' + c.service_class_rev, c.enabled ? '启用' : '关闭', c.priority,
+    c.max_queue_ms + ' / ' + c.target_ttft_ms, c.input_budget + ' / ' + c.output_budget, c.applications.join(', '), c.fallbacks.join(', '),
+  ]));
+  table('capacity-profiles', ['画像', '量化 / 引擎', '设备', '来源', '槽位 / 样本', '冷启动 / 热启动 ms', '预填充 / 解码 Token/s', '样本时间'], record.profiles.map((p) => [
+    p.profile_id, p.quantization + ' / ' + p.engine, p.device, p.source === 'measured' ? '实测' : '估算', p.slots + ' / ' + p.samples,
+    (p.cold_ms ?? '—') + ' / ' + (p.warm_ms ?? '—'), (p.prefill_tokens_per_second ?? '—') + ' / ' + (p.decode_tokens_per_second ?? '—'), date(p.measured_at),
+  ]));
+  table('capacity-reservations', ['预留', '等级', '模型 / 池', '状态', '原因', '预留输入 / 输出', '释放时间'], record.recent_reservations.map((r) => [
+    r.reservation_id, r.service_class, r.model + ' / ' + (r.actual_pool ?? r.pool), r.state, r.queue_reason,
+    r.input_tokens + ' / ' + r.max_output_tokens, date(r.released_at),
+  ]));
+  table('capacity-actions', ['池 / 决策', '操作', '原因', '实例状态', '预热 / 探针 ms', '时间'], record.actions.map((a) => [
+    a.pool + ' / ' + a.scaling_id, a.action, a.reason, [a.instance_state, a.instance_failure].filter(Boolean).join(' / '),
+    (a.warmup_ms ?? '—') + ' / ' + (a.probe_ms ?? '—'), date(a.created_at),
+  ]));
+  table('capacity-windows', ['采样时间', '资源池', '就绪 / 预热', '排队 / 执行', '观测首字 / 目标 ms'], record.windows.map((w) => [
+    date(w.window_start), w.pool, w.ready_replicas + ' / ' + w.warming_replicas, w.pending + ' / ' + w.active,
+    (w.observed_ttft_ms ?? '—') + ' / ' + (w.target_ttft_ms ?? '—'),
+  ]));
+  table('capacity-fair', ['调度组', '窗口', '权重', '获准请求'], fair.map((w) => [w.group, w.window_sequence, w.weight, w.admitted]));
+  table('capacity-evaluations', ['评估', '任务 / 域', '样本', '主 / 替代 / 门槛（基点）', '状态', '操作'], record.evaluations.map((e) => [
+    e.evaluation_id, e.task + ' / ' + e.transfer_domain, e.samples, [e.primary_score_bps, e.alternate_score_bps, e.minimum_score_bps].join(' / '),
+    e.revoked_at ? '已撤销' : '已生效', evaluationAction(e),
+  ]));
+  const admin = identity.role === 'admin';
+  for (const option of byId('capacity-type').options) option.disabled = !admin && option.value !== 'profiles';
+  if (!admin) byId('capacity-type').value = 'profiles';
+  updateConfigType();
+}
+
+function evaluationAction(e) {
+  if (e.revoked_at || identity.role !== 'admin') return '—';
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'secondary';
+  button.textContent = '撤销';
+  button.addEventListener('click', () => handle(async () => {
+    await json('/api/capacity/evaluations/' + e.evaluation_id + '/revoke', {});
+    await capacity();
+  }));
+  return button;
+}
+
+function updateConfigType() {
+  const named = ['pools', 'classes'].includes(value('capacity-type'));
+  byId('capacity-name-label').hidden = !named;
+  byId('capacity-name').required = named;
+  byId('capacity-load-config').textContent = named ? '读取当前配置' : '填写样例';
+}
+
+function loadCapacityConfig() {
+  const kind = value('capacity-type');
+  const name = value('capacity-name');
+  const templates = {
+    pools: { revision: 0, pack: '', engine: '', transfer_domain: 'local', nodes: [], allow_cpu: true, min_replicas: 1,
+      max_replicas: 1, window_ms: 2000, cooldown_ms: 6000, max_context: 2048,
+      tariff: { revision: 1, input_micros_per_million: 0, output_micros_per_million: 0 } },
+    classes: { service_class_rev: 0, enabled: true, priority: 'interactive', max_queue_ms: 2500, target_ttft_ms: 1000,
+      input_budget: 50000, output_budget: 10000, transfer_domain: 'local', applications: [], pools: [], fallbacks: [] },
+    profiles: { pack: '', engine: '', device: '', source: 'estimated', slots: 1, samples: 0 },
+    evaluations: { primary_pack: '', alternate_pack: '', task: 'chat', transfer_domain: 'local', report_sha256: '',
+      samples: 0, primary_score_bps: 0, alternate_score_bps: 0, minimum_score_bps: 0 },
+  };
+  const prior = kind === 'pools' ? capacityView?.pools.find((p) => p.pool === name) :
+    kind === 'classes' ? capacityView?.service_classes.find((c) => c.service_class === name) : undefined;
+  byId('capacity-body').value = JSON.stringify(prior ?? templates[kind], null, 2);
+}
+
+async function showReservation(id, target) {
+  const record = await json('/inference/reservations/' + encodeURIComponent(id));
+  set(target, JSON.stringify(record, null, 2));
+  byId(target).hidden = false;
+}
+
+function renderPlan(plan) {
+  lastPlan = plan;
+  const measured = plan.samples.filter((sample) => sample.service_time_source === 'recorded-execution').length;
+  set('plan-meta', '历史样本 ' + plan.samples.length + ' · 复用实测服务时间 ' + measured + ' · ' + plan.trace_sha256);
+  const policies = [['固定', plan.fixed], ['弹性', plan.elastic]];
+  table('plan-result', ['策略', '就绪峰值 / 上限', '完成', '等待超时', '取消', '首字超目标', '首字 P95 ms'], policies.map(([label, r]) => [
+    label, r.peak_ready_replicas + ' / ' + r.maximum_replicas, r.completed, r.queue_timeouts, r.cancelled, r.missed_ttft_slo, r.ttft_p95_ms,
+  ]));
+  table('plan-actions', ['试算毫秒', '弹性操作', '目标副本'], plan.elastic.actions.map((a) => [a.at_ms, a.action, a.replicas]));
+  byId('export-plan').hidden = false;
+}
+
 function reportFilter(withState) {
   const params = new URLSearchParams();
   if (value('filter-model')) params.set('model', value('filter-model'));
@@ -238,6 +337,9 @@ function resetSession() {
   requestPage = new URLSearchParams();
   requestBefore = undefined;
   inference = undefined;
+  capacityView = undefined;
+  lastPlan = undefined;
+  legacyPreview = undefined;
   byId('cancel').disabled = true;
   for (const id of ['nodes', 'instances', 'packs', 'requests', 'hardware', 'benchmarks', 'timeline-events', 'batch-results', 'result', 'result-meta', 'usage', 'usage-range']) {
     byId(id).replaceChildren();
@@ -249,6 +351,12 @@ function resetSession() {
   for (const form of document.querySelectorAll('.tab form')) form.reset();
   for (const id of ['deploy-node', 'deploy-pack', 'batch-nodes', 'batch-pack']) byId(id).replaceChildren();
   for (const id of ['online', 'ready', 'slots', 'versions']) set(id, '—');
+  for (const id of ['plan-pool', 'capacity-outstanding', 'capacity-pools', 'capacity-classes', 'capacity-profiles', 'capacity-reservations',
+    'capacity-actions', 'capacity-windows', 'capacity-fair', 'capacity-evaluations', 'plan-meta', 'plan-result', 'plan-actions']) byId(id).replaceChildren();
+  for (const id of ['capacity-reservation', 'infer-reservation-receipt', 'export-plan', 'legacy-adopt', 'legacy-result']) byId(id).hidden = true;
+  set('capacity-reservation', '');
+  set('infer-reservation-receipt', '');
+  set('legacy-result', '');
   notice('');
 }
 function eventAction(id, name, action) {
@@ -263,6 +371,7 @@ for (const button of document.querySelectorAll('[data-tab]')) {
     showTab(button.dataset.tab);
     if (!canView(activeTab)) return;
     if (activeTab === 'operations') await metrics();
+    if (activeTab === 'capacity') await capacity();
     if (activeTab === 'overview' || activeTab === 'release') await overview();
   }));
 }
@@ -278,10 +387,59 @@ eventAction('connect', 'submit', async () => {
   set('scope', identity.tenant + ' / ' + identity.actor + ' / ' + identity.role);
   notice('连接成功');
   if (canView(activeTab) && activeTab === 'operations') await metrics();
+  if (canView(activeTab) && activeTab === 'capacity') await capacity();
   if (canView(activeTab) && (activeTab === 'overview' || activeTab === 'release')) await overview();
 });
 eventAction('reload', 'click', overview);
 eventAction('refresh-metrics', 'click', metrics);
+eventAction('capacity-refresh', 'click', capacity);
+eventAction('capacity-reservation-search', 'submit', () => showReservation(value('capacity-reservation-id'), 'capacity-reservation'));
+eventAction('infer-inspect-reservation', 'submit', () => showReservation(value('infer-reservation-id'), 'infer-reservation-receipt'));
+byId('capacity-type').addEventListener('change', updateConfigType);
+eventAction('capacity-load-config', 'click', loadCapacityConfig);
+eventAction('capacity-config', 'submit', async () => {
+  const kind = value('capacity-type');
+  const suffix = ['pools', 'classes'].includes(kind) ? '/' + encodeURIComponent(value('capacity-name')) : '';
+  await json('/api/capacity/' + kind + suffix, JSON.parse(value('capacity-body')));
+  await capacity();
+  loadCapacityConfig();
+  notice('已保存容量配置');
+});
+eventAction('capacity-plan', 'submit', async () => {
+  renderPlan(await json('/api/capacity/plan', { pool: value('plan-pool'),
+    from: new Date(value('plan-from')).toISOString(), until: new Date(value('plan-until')).toISOString(),
+    fixed_replicas: Number(value('plan-fixed')), elastic_maximum: Number(value('plan-maximum')) }));
+});
+eventAction('legacy-preview', 'submit', async () => {
+  const model = value('legacy-model');
+  const domain = value('legacy-domain');
+  const url = '/api/capacity/legacy-routes/' + encodeURIComponent(model);
+  const plan = await json(url, { transfer_domain: domain });
+  legacyPreview = { model, domain, url, digest: plan.preview_sha256 };
+  set('legacy-result', JSON.stringify(plan, null, 2));
+  byId('legacy-result').hidden = false;
+  byId('legacy-adopt').hidden = plan.conflicts.length > 0 || identity.role !== 'admin';
+});
+eventAction('legacy-adopt', 'click', async () => {
+  const preview = legacyPreview;
+  if (!preview || preview.model !== value('legacy-model') || preview.domain !== value('legacy-domain')) {
+    throw new Error('请先查看当前模型与传输域的对照结果');
+  }
+  await json(preview.url, { transfer_domain: preview.domain, preview_sha256: preview.digest });
+  legacyPreview = undefined;
+  byId('legacy-adopt').hidden = true;
+  await capacity();
+  notice('已采用固定池映射');
+});
+eventAction('export-plan', 'click', () => {
+  if (!lastPlan) return;
+  const uri = URL.createObjectURL(new Blob([JSON.stringify(lastPlan, null, 2) + '\n'], { type: 'application/json' }));
+  const link = document.createElement('a');
+  link.href = uri;
+  link.download = 'capacity-plan-' + lastPlan.input.pool + '.json';
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(uri), 1000);
+});
 eventAction('filter-requests', 'submit', () => renderRequests(reportFilter(true)));
 eventAction('requests-older', 'click', () => {
   const params = new URLSearchParams(requestPage);
@@ -478,24 +636,57 @@ eventAction('prompt-form', 'submit', async () => {
   set('result', '');
   set('result-meta', '');
   byId('request-receipt').hidden = true;
+  byId('infer-reservation-receipt').hidden = true;
+  byId('infer-reservation-id').value = '';
   notice('');
+  let reservation;
   try {
     const stream = byId('stream').checked;
-    const headers = { 'X-Fleet-Timeout-Ms': value('infer-timeout') };
-    if (value('infer-version')) headers['X-Fleet-Version'] = value('infer-version');
+    const model = value('infer-model');
+    const prompt = value('prompt');
+    const maxTokens = Number(value('max-tokens'));
+    const timeout = value('infer-timeout');
+    const serviceClass = value('infer-class');
+    const version = value('infer-version');
+    const fallbacks = value('infer-fallbacks').split(',').map((item) => item.trim()).filter(Boolean);
+    const headers = { 'X-Fleet-Timeout-Ms': timeout };
+    if (serviceClass) {
+      if (version) throw new Error('服务等级已指定资源池，请清除固定版本');
+      const response = await request('/inference/reservations', { method: 'POST', signal: current.signal,
+        headers: { 'Idempotency-Key': crypto.randomUUID() }, body: JSON.stringify({
+          service_class: serviceClass, model, allowed_fallbacks: fallbacks,
+          input_tokens: new TextEncoder().encode(prompt).length + 48, max_output_tokens: maxTokens,
+          deadline: new Date(Date.now() + Number(timeout) - 50).toISOString(),
+        }) });
+      reservation = (await response.json()).reservation_id;
+      current.signal.throwIfAborted();
+      headers['X-Fleet-Reservation'] = reservation;
+      byId('infer-reservation-id').value = reservation;
+      set('result-meta', reservation);
+    } else {
+      if (fallbacks.length) throw new Error('请先指定可使用替代模型的服务等级');
+      if (version) headers['X-Fleet-Version'] = version;
+    }
     const response = await request('/v1/chat/completions', {
-      method: 'POST', headers, signal: inference.signal,
-      body: JSON.stringify({
-        model: value('infer-model'), messages: [{ role: 'user', content: value('prompt') }],
-        max_tokens: Number(value('max-tokens')), stream,
-      }),
+      method: 'POST', headers, signal: current.signal,
+      body: JSON.stringify({ model, messages: [{ role: 'user', content: prompt }], max_tokens: maxTokens, stream }),
     });
     byId('inspect-request-id').value = response.headers.get('X-Fleet-Request') ?? '';
-    set('result-meta', ['X-Fleet-Request', 'X-Fleet-Node', 'X-Fleet-Model-Version', 'X-Fleet-Engine', 'X-Fleet-Route-Revision']
+    set('result-meta', ['X-Fleet-Request', 'X-Fleet-Reservation', 'X-Fleet-Node', 'X-Fleet-Model-Version', 'X-Fleet-Engine', 'X-Fleet-Route-Revision', 'X-Fleet-Evaluation']
       .map((header) => response.headers.get(header)).filter(Boolean).join(' · '));
     if (stream) await readStream(response);
     else set('result', (await response.json()).choices?.[0]?.message?.content ?? '');
   } catch (error) {
+    if (inference === current && reservation) {
+      // A request may have been cancelled before the stream was attached.
+      await json('/inference/reservations/' + reservation + '/cancel', {}).catch(() => {});
+    }
+    if (inference === current && error.receipt) {
+      byId('infer-reservation-id').value = error.receipt.reservation_id;
+      set('infer-reservation-receipt', JSON.stringify(error.receipt, null, 2));
+      byId('infer-reservation-receipt').hidden = false;
+      error.message = error.receipt.queue_reason || error.message;
+    }
     if (error.name === 'AbortError') {
       if (inference === current) notice('已停止接收');
     }
