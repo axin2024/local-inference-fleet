@@ -33,7 +33,7 @@ input[type=checkbox]{accent-color:var(--blue)}
 button{background:var(--blue);border-color:var(--blue);color:white;font-weight:600;cursor:pointer;width:fit-content;white-space:nowrap}
 button.secondary{background:#ecf0fa;border-color:#cfd8ee;color:#344571}
 button:disabled{opacity:.52;cursor:default}
-button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-visible,summary:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
+button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-visible,summary:focus-visible,.scroll:focus-visible{outline:2px solid var(--blue);outline-offset:2px}
 #connect{display:grid;grid-template-columns:minmax(130px,230px) auto}
 #notice{margin-top:14px;padding:8px 12px;border:1px solid #b3d5ce;background:#edf8f2;color:#21584d;border-radius:7px;overflow-wrap:anywhere}
 #notice[data-level=error]{border-color:#e7b6b1;background:#fdf0ef;color:#8c2a2a}

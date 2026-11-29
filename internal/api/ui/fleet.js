@@ -743,11 +743,11 @@ eventAction('load-usage', 'click', async () => {
   params.set('from', from);
   params.set('until', until);
   const rows = await json('/api/usage?' + params.toString());
-  set('usage-range', date(from) + ' 至 ' + date(until));
-  table('usage', ['模型 / 版本', '状态', '请求数', '输入 Token', '生成 Token', '有输出采样的请求'], rows.map((item) => [
-    item.model + ' / ' + item.model_version, item.state, item.requests, item.prompt_tokens,
-    item.generated_tokens, item.attempts_with_generated_tokens,
-  ]));
+  const utc = (stamp) => stamp.replace('T', ' ').replace('Z', '');
+  set('usage-range', `租户 ${identity.tenant} · UTC 入队时间 ${utc(from)} 至 ${utc(until)}（含起始时刻，不含截止时刻）`);
+  table('usage', ['租户', '请求模型', '模型包 / 版本', '状态', '请求数', '输入 Token', '生成 Token', '有输入计量的请求', '有输出计量的请求'],
+    rows.map((item) => [item.tenant, item.model, item.pack_model + ' / ' + item.model_version, item.state, item.requests,
+      item.prompt_tokens, item.generated_tokens, item.attempts_with_prompt_tokens, item.attempts_with_generated_tokens]));
 });
 eventAction('export-metrics', 'click', async () => {
   const response = await request('/api/metrics/export');

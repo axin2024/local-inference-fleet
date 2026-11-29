@@ -71,7 +71,9 @@ func (s *Store) Requests(ctx context.Context, i Identity, filter RequestFilter) 
 }
 
 type UsageRow struct {
+	Tenant         string `json:"tenant"`
 	Model          string `json:"model"`
+	PackModel      string `json:"pack_model"`
 	Version        string `json:"model_version"`
 	State          string `json:"state"`
 	Requests       int64  `json:"requests"`
@@ -89,9 +91,9 @@ func (s *Store) Usage(ctx context.Context, i Identity, filter RequestFilter) ([]
 		return nil, ErrInvalid
 	}
 	where, args := requestWindow(i.Tenant, filter)
-	rows, err := s.db.QueryContext(ctx, `SELECT r.model,p.version,r.state,COUNT(*),COUNT(r.prompt_tokens),COUNT(r.generated_tokens),
+	rows, err := s.db.QueryContext(ctx, `SELECT r.tenant,r.model,p.model,p.version,r.state,COUNT(*),COUNT(r.prompt_tokens),COUNT(r.generated_tokens),
 		SUM(r.prompt_tokens),SUM(r.generated_tokens) FROM inference_requests r JOIN packs p ON (p.tenant,p.digest)=(r.tenant,r.pack)`+
-		where+` GROUP BY r.model,p.version,r.state ORDER BY r.model,p.version,r.state`, args...)
+		where+` GROUP BY r.tenant,r.model,p.model,p.version,r.state ORDER BY r.model,p.version,r.state,p.model`, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -99,8 +101,8 @@ func (s *Store) Usage(ctx context.Context, i Identity, filter RequestFilter) ([]
 	values := make([]UsageRow, 0)
 	for rows.Next() {
 		var row UsageRow
-		if err := rows.Scan(&row.Model, &row.Version, &row.State, &row.Requests, &row.MeasuredPrompt, &row.MeasuredOutput,
-			&row.PromptTokens, &row.OutputTokens); err != nil {
+		if err := rows.Scan(&row.Tenant, &row.Model, &row.PackModel, &row.Version, &row.State, &row.Requests,
+			&row.MeasuredPrompt, &row.MeasuredOutput, &row.PromptTokens, &row.OutputTokens); err != nil {
 			return nil, err
 		}
 		values = append(values, row)

@@ -173,7 +173,10 @@
         </form>
         <div class="scroll" id="requests"></div><button id="requests-older" type="button" class="secondary" hidden>较早请求</button>
       </article>
-      <article><div class="heading"><h2>模型用量</h2><button id="load-usage" type="button" class="secondary">按当前时间范围统计</button></div><p id="usage-range" class="muted"></p><div class="scroll" id="usage"></div></article>
+      <article><div class="heading"><h2 id="usage-heading">模型用量</h2><button id="load-usage" type="button" class="secondary">按当前时间范围统计</button></div>
+        <p id="usage-range" class="muted" role="status"></p>
+        <div class="scroll" id="usage" role="region" aria-labelledby="usage-heading" aria-describedby="usage-range" tabindex="0"></div>
+      </article>
       <div class="split"><article><h2>节点采样</h2><div class="scroll" id="hardware"></div></article>
       <article><h2>已记录的基准</h2><div id="benchmarks" class="stack"></div></article></div>
       <article><h2>对象时间线</h2>

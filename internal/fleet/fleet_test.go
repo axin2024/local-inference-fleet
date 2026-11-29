@@ -307,11 +307,48 @@ func TestMySQLDeploymentAndAdmission(t *testing.T) {
 		if len(next.Requests) != 2 || next.Before != "" || next.Requests[0].ID >= page.Before {
 			t.Fatalf("pagination repeated or lost tied records: %+v", next)
 		}
-		rows, err := s.Usage(ctx, admin, RequestFilter{Model: "demo", From: now, Until: now.Add(time.Minute)})
+		until := now.Add(time.Minute)
+		_, err = s.db.ExecContext(ctx, `UPDATE inference_requests SET enqueued_at=? WHERE tenant=? AND dedupe_key='paging-0'`, until, app.Tenant)
 		must(t, err)
-		if len(rows) != 2 || rows[0].State != "queued" || rows[0].Requests != 102 || rows[0].OutputTokens != nil ||
-			rows[1].State != "completed" || rows[1].MeasuredOutput != 1 || rows[1].OutputTokens == nil || *rows[1].OutputTokens != 0 {
+		alternative := fixture("v2")
+		alternative.Model = "demo-alternative"
+		alternativePack, err := s.RegisterPack(ctx, admin, alternative)
+		must(t, err)
+		_, err = s.db.ExecContext(ctx, `UPDATE inference_requests SET pack=? WHERE tenant=? AND dedupe_key='paging-1'`, alternativePack.Digest, app.Tenant)
+		must(t, err)
+		other := Identity{Tenant: "annex", Actor: admin.Actor, Role: "admin"}
+		_, err = s.Provision(ctx, other, time.Hour)
+		must(t, err)
+		otherPack, err := s.RegisterPack(ctx, other, fixture("v2"))
+		must(t, err)
+		_, err = s.db.ExecContext(ctx, `INSERT INTO inference_requests(tenant,id,actor,dedupe_key,input_digest,model,requested_version,
+			context_tokens,max_tokens,streaming,state,deadline,pack,prompt_tokens,generated_tokens,enqueued_at)
+			SELECT ?,id,actor,dedupe_key,input_digest,model,requested_version,context_tokens,max_tokens,streaming,state,deadline,?,99,11,enqueued_at
+			FROM inference_requests WHERE tenant=? AND id=?`, other.Tenant, otherPack.Digest, app.Tenant, measured.ID)
+		must(t, err)
+		usageFilter := RequestFilter{Model: "demo", From: now, Until: until}
+		rows, err := s.Usage(ctx, admin, usageFilter)
+		must(t, err)
+		if len(rows) != 3 {
+			t.Fatalf("report did not group model packs separately: %+v", rows)
+		}
+		for _, row := range rows {
+			if row.Tenant != app.Tenant || row.Model != "demo" || row.Version != "v2" {
+				t.Fatalf("unexpected usage scope: %+v", row)
+			}
+		}
+		if rows[0].State != "queued" || rows[0].PackModel != "demo" || rows[0].Requests != 100 || rows[0].OutputTokens != nil ||
+			rows[1].State != "queued" || rows[1].PackModel != "demo-alternative" || rows[1].Requests != 1 || rows[1].OutputTokens != nil {
+			t.Fatalf("usage did not include the start, exclude the end, or separate packs: %+v", rows)
+		}
+		if rows[2].State != "completed" || rows[2].MeasuredOutput != 1 || rows[2].OutputTokens == nil || *rows[2].OutputTokens != 0 {
 			t.Fatalf("report did not separate a measured zero from missing data: %+v", rows)
+		}
+		otherRows, err := s.Usage(ctx, other, usageFilter)
+		must(t, err)
+		if len(otherRows) != 1 || otherRows[0].Tenant != other.Tenant || otherRows[0].Requests != 1 ||
+			otherRows[0].OutputTokens == nil || *otherRows[0].OutputTokens != 11 {
+			t.Fatalf("usage crossed tenant scope: %+v", otherRows)
 		}
 	})
 }
