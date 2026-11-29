@@ -86,6 +86,13 @@ func (s *Store) Reclaim(protected map[string]bool) (string, error) {
 }
 
 func (s *Store) Import(ctx context.Context, directory, acceptedLicense string, freeBytes int64) (Manifest, Progress, error) {
+	return s.ImportObserved(ctx, directory, acceptedLicense, freeBytes, nil)
+}
+
+// ImportObserved reports verified bytes before the final package verification and publication.
+func (s *Store) ImportObserved(ctx context.Context, directory, acceptedLicense string, freeBytes int64,
+	observe func(Manifest, Progress) error,
+) (Manifest, Progress, error) {
 	var manifest Manifest
 	var progress Progress
 	source, err := os.OpenRoot(directory)
@@ -105,6 +112,21 @@ func (s *Store) Import(ctx context.Context, directory, acceptedLicense string, f
 	if acceptedLicense != manifest.License {
 		return manifest, progress, errors.New("explicit license acceptance is required")
 	}
+	var notify func(Progress) error
+	if observe != nil {
+		digest, _, err := manifest.Digest()
+		if err != nil {
+			return manifest, progress, err
+		}
+		initial := Progress{Digest: digest}
+		for _, artifact := range manifest.Files {
+			initial.Remaining += artifact.Bytes
+		}
+		notify = func(progress Progress) error { return observe(manifest, progress) }
+		if err := notify(initial); err != nil {
+			return manifest, initial, err
+		}
+	}
 	files := make(map[string]*os.File, len(manifest.Files))
 	defer func() {
 		for _, file := range files {
@@ -122,18 +144,22 @@ func (s *Store) Import(ctx context.Context, directory, acceptedLicense string, f
 			return manifest, progress, fmt.Errorf("source size mismatch for %s", artifact.Name)
 		}
 	}
-	progress, err = s.Stage(ctx, manifest, freeBytes, func(ctx context.Context, file Artifact, offset int64, into []byte) error {
+	progress, err = s.stage(ctx, manifest, freeBytes, func(ctx context.Context, file Artifact, offset int64, into []byte) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		_, err := files[file.Name].ReadAt(into, offset)
 		return err
-	})
+	}, notify)
 	return manifest, progress, err
 }
 
 // Stage resumes only from chunks that can still be verified against the manifest.
 func (s *Store) Stage(ctx context.Context, manifest Manifest, freeBytes int64, fetch Fetch) (Progress, error) {
+	return s.stage(ctx, manifest, freeBytes, fetch, nil)
+}
+
+func (s *Store) stage(ctx context.Context, manifest Manifest, freeBytes int64, fetch Fetch, notify func(Progress) error) (Progress, error) {
 	var progress Progress
 	digest, encoded, err := manifest.Digest()
 	if err != nil {
@@ -151,6 +177,9 @@ func (s *Store) Stage(ctx context.Context, manifest Manifest, freeBytes int64, f
 		}
 		for _, file := range manifest.Files {
 			progress.Reused += file.Bytes
+		}
+		if notify != nil {
+			return progress, notify(progress)
 		}
 		return progress, nil
 	} else if !errors.Is(err, fs.ErrNotExist) {
@@ -174,13 +203,18 @@ func (s *Store) Stage(ctx context.Context, manifest Manifest, freeBytes int64, f
 		progress.Reused += verified
 		progress.Remaining += file.Bytes - verified
 	}
+	if notify != nil {
+		if err := notify(progress); err != nil {
+			return progress, err
+		}
+	}
 	available := freeBytes - int64(len(encoded))
 	if progress.Remaining > available {
 		return progress, &DiskShortfall{Missing: progress.Remaining - available}
 	}
 	for _, file := range manifest.Files {
 		path := filepath.Join(digest, file.Name)
-		if err := s.transfer(ctx, path, file, offsets[file.Name], buffer, fetch, &progress); err != nil {
+		if err := s.transfer(ctx, path, file, offsets[file.Name], buffer, fetch, &progress, notify); err != nil {
 			return progress, fmt.Errorf("transfer %s: %w", file.Name, err)
 		}
 		if err := verifyFile(ctx, s.root, path, file, file.Name == manifest.Entry, buffer); err != nil {
@@ -286,7 +320,7 @@ func (s *Store) verifiedPrefix(ctx context.Context, path string, artifact Artifa
 	return offset, nil
 }
 
-func (s *Store) transfer(ctx context.Context, path string, artifact Artifact, offset int64, buffer []byte, fetch Fetch, progress *Progress) error {
+func (s *Store) transfer(ctx context.Context, path string, artifact Artifact, offset int64, buffer []byte, fetch Fetch, progress *Progress, notify func(Progress) error) error {
 	file, err := s.root.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return err
@@ -316,6 +350,11 @@ func (s *Store) transfer(ctx context.Context, path string, artifact Artifact, of
 		offset += count
 		progress.Fetched += count
 		progress.Remaining -= count
+		if notify != nil {
+			if err := notify(*progress); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
 }

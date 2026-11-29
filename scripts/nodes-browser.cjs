@@ -7,8 +7,10 @@ const { chromium } = require(process.env.FLEET_TEST_PLAYWRIGHT || 'playwright');
 async function run() {
   const origin = process.env.FLEET_NODES_ORIGIN;
   const token = process.env.FLEET_NODES_ADMIN;
+  const incoming = process.env.FLEET_NODES_IMPORT;
   assert.match(origin, /^http:\/\/127\.0\.0\.1:\d+$/);
   assert.ok(token);
+  assert.match(incoming, /^[a-f0-9]{64}$/);
   const browser = await chromium.launch({ executablePath: process.env.FLEET_TEST_CHROME || undefined });
   const nodeLabels = {
     'live-cpu': ['在线', '可进入候选', 'Fixture CPU', '0 MiB'],
@@ -72,8 +74,24 @@ async function run() {
       if (process.env.FLEET_NODE_EVIDENCE) {
         await page.locator('#packs').screenshot({ path: join(process.env.FLEET_NODE_EVIDENCE, `warehouse-${width}.png`) });
       }
+      const importing = page.locator(`[data-import-digest="${incoming}"]`);
+      await importing.getByRole('heading', { name: 'fixture · incoming · 正在导入' }).waitFor();
+      assert.equal(await importing.getByRole('progressbar').getAttribute('value'), '0');
+      assert.match(await importing.textContent(), /已核验字节0 B \/ 27 B剩余27 B/);
+      assert.match(await importing.textContent(), /授权许可Apache-2.0导入操作人node-operator/);
+      if (process.env.FLEET_NODE_EVIDENCE) {
+        await importing.screenshot({ path: join(process.env.FLEET_NODE_EVIDENCE, `import-active-${width}.png`) });
+      }
+      if (width === 390) {
+        const completed = await page.request.post(`${origin}/fixture/complete-import`, { headers: { Authorization: `Bearer ${token}` } });
+        assert.equal(completed.status(), 204);
+        await importing.waitFor({ state: 'detached' });
+        const receipt = page.locator(`#packs [data-pack="${incoming}"]`);
+        await receipt.waitFor();
+        assert.match(await receipt.textContent(), /已校验 27 B \/ 27 B · 剩余 0 B/);
+      }
       await page.close();
-      console.log(`${width}px verified node health, protected cache digest, confirmed deployment transfer and durable import receipt`);
+      console.log(`${width}px verified node health, protected cache digest, active import and durable receipt`);
     }
   } finally {
     await browser.close();

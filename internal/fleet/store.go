@@ -104,7 +104,8 @@ func (s *Store) Ready(ctx context.Context) error {
 	var value int
 	return s.db.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM inference_reservations WHERE id='')
 		+ (SELECT COUNT(protected_cache_packs) FROM nodes WHERE id='')
-		+ (SELECT COUNT(import_receipt) FROM packs WHERE digest='')`).Scan(&value)
+		+ (SELECT COUNT(import_receipt) FROM packs WHERE digest='')
+		+ (SELECT COUNT(*) FROM model_imports WHERE digest='')`).Scan(&value)
 }
 
 type Identity struct {
@@ -177,8 +178,16 @@ func (s *Store) Revoke(ctx context.Context, i Identity, actor string) (int64, er
 }
 
 func transaction[T any](ctx context.Context, s *Store, action func(*sql.Tx) (T, error)) (T, error) {
+	return transactionOn(ctx, s.db, action)
+}
+
+type transactionSource interface {
+	BeginTx(context.Context, *sql.TxOptions) (*sql.Tx, error)
+}
+
+func transactionOn[T any](ctx context.Context, source transactionSource, action func(*sql.Tx) (T, error)) (T, error) {
 	var zero T
-	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+	tx, err := source.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return zero, err
 	}

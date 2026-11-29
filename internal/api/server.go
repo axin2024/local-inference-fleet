@@ -60,6 +60,7 @@ func (s *Server) Handler() http.Handler {
 		return state{"retired"}, s.store.RetireNode(r.Context(), i, r.PathValue("node"), in.Epoch)
 	})))
 	mux.HandleFunc("GET /api/packs", s.auth(read(s.store.Packs)))
+	mux.HandleFunc("GET /api/model-imports", s.auth(read(s.store.ModelImports)))
 	mux.HandleFunc("GET /api/instances", s.auth(read(s.store.Instances)))
 	mux.HandleFunc("POST /api/instances", s.auth(mutate(func(r *http.Request, i fleet.Identity, in fleet.Deployment) (fleet.Instance, error) {
 		return s.store.Deploy(r.Context(), i, in)

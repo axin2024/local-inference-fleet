@@ -13,6 +13,8 @@ let identity;
 let auth = new AbortController();
 let nodes = [];
 let packs = [];
+let visibleImports = new Set();
+let importRefresh = 0;
 let inference;
 let timelineObject = '';
 let timelineBefore;
@@ -230,6 +232,49 @@ function renderPacks() {
   byId('packs').replaceChildren(...(cards.length ? cards : ['暂无登记的模型包']));
 }
 
+async function refreshImports() {
+  const session = auth;
+  const sequence = ++importRefresh;
+  const imports = list(await json('/api/model-imports'));
+  if (session !== auth || sequence !== importRefresh) return;
+  const current = new Set(imports.map(item => item.digest));
+  const finished = [...visibleImports].some(digest => !current.has(digest));
+  visibleImports = current;
+  const status = { importing: '正在导入', verifying: '正在验证模型包', failed: '导入失败', interrupted: '导入中断' };
+  const cards = imports.map(item => {
+    const card = document.createElement('section');
+    card.className = 'fact-panel pack-card';
+    card.dataset.importDigest = item.digest;
+    const title = document.createElement('h3');
+    title.textContent = `${item.model} · ${item.version} · ${status[item.state]}`;
+    const progress = document.createElement('progress');
+    const verified = item.reused_bytes + item.fetched_bytes;
+    const total = verified + item.remaining_bytes;
+    progress.max = total;
+    progress.value = verified;
+    progress.setAttribute('aria-label', `${item.model} ${item.version} 已校验导入量`);
+    card.append(title, progress, facts([
+      ['已核验字节', `${exactBytes(verified)} / ${exactBytes(total)}`], ['剩余', exactBytes(item.remaining_bytes)],
+      ['复用 / 写入', `${exactBytes(item.reused_bytes)} / ${exactBytes(item.fetched_bytes)}`],
+      ['授权许可', item.license], ['导入操作人', item.imported_by], ['版本摘要', item.digest], ['最近更新', date(item.updated_at)],
+    ]));
+    return card;
+  });
+  byId('model-imports').replaceChildren(...cards);
+  byId('model-imports').hidden = cards.length === 0;
+  return finished;
+}
+
+async function pollImports() {
+  try {
+    if (activeTab === 'release' && canView(activeTab) && !document.hidden && await refreshImports()) await overview();
+  } catch (error) {
+    if (error.name !== 'AbortError' && identity) notice(error.message, 'error');
+  } finally {
+    window.setTimeout(pollImports, 3000);
+  }
+}
+
 function instanceDetails(item, focus = false) {
   selectedInstance = item?.id;
   byId('instance-detail').hidden = !item;
@@ -272,7 +317,7 @@ function drainButton(item) {
 
 async function overview() {
   const [nodeResult, instanceResult, packResult] = await Promise.all([
-    json('/api/nodes'), json('/api/instances'), json('/api/packs'),
+    json('/api/nodes'), json('/api/instances'), json('/api/packs'), refreshImports(),
   ]);
   nodes = list(nodeResult);
   packs = list(packResult);
@@ -776,6 +821,9 @@ function resetSession() {
   identity = undefined;
   nodes = [];
   packs = [];
+  visibleImports.clear();
+  byId('model-imports').replaceChildren();
+  byId('model-imports').hidden = true;
   instances = [];
   selectedInstance = undefined;
   scalingPolicy = undefined;
@@ -856,6 +904,7 @@ eventAction('connect', 'submit', async () => {
   if (canView(activeTab) && (activeTab === 'overview' || activeTab === 'release')) await overview();
 });
 eventAction('reload', 'click', overview);
+window.setTimeout(pollImports, 3000);
 eventAction('refresh-metrics', 'click', metrics);
 eventAction('capacity-refresh', 'click', capacity);
 byId('service-policy-class').addEventListener('change', loadServicePolicy);

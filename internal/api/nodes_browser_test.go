@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -88,6 +89,84 @@ func TestMySQLNodeWorkbench(t *testing.T) {
 	manifest.Version = "legacy"
 	_, err = store.RegisterPack(ctx, admin, manifest)
 	check(err)
+	pending := manifest
+	pending.Version = "incoming"
+	incomingDir := t.TempDir()
+	incomingDigest, incomingJSON, err := pending.Digest()
+	check(err)
+	check(os.WriteFile(filepath.Join(incomingDir, "manifest.json"), incomingJSON, 0600))
+	check(os.WriteFile(filepath.Join(incomingDir, pending.Entry), content, 0600))
+	if _, _, err := store.ImportModel(ctx, admin, registry, incomingDir, pending.License, 1); err == nil {
+		t.Fatal("under-budget import completed")
+	}
+	imports, err := store.ModelImports(ctx, admin)
+	check(err)
+	if len(imports) != 1 || imports[0].State != "failed" || imports[0].Remaining != int64(len(content)) {
+		t.Fatalf("failed import state: %+v", imports)
+	}
+	blocker := manifest
+	blocker.Version = "fixture-holding-storage"
+	blocked, unblock := make(chan struct{}), make(chan struct{})
+	var release sync.Once
+	advance := func() { release.Do(func() { close(unblock) }) }
+	defer advance()
+	blockResult := make(chan error, 1)
+	go func() {
+		_, err := registry.Stage(ctx, blocker, 1<<20, func(_ context.Context, _ warehouse.Artifact, _ int64, buffer []byte) error {
+			close(blocked)
+			select {
+			case <-unblock:
+				copy(buffer, content)
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		})
+		blockResult <- err
+	}()
+	select {
+	case <-blocked:
+	case err := <-blockResult:
+		t.Fatalf("warehouse fixture failed: %v", err)
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	importResult := make(chan error, 1)
+	go func() {
+		_, _, err := store.ImportModel(ctx, admin, registry, incomingDir, pending.License, 1<<20)
+		importResult <- err
+	}()
+	for {
+		imports, err = store.ModelImports(ctx, admin)
+		check(err)
+		if len(imports) == 1 && imports[0].State == "importing" {
+			break
+		}
+		select {
+		case err := <-importResult:
+			t.Fatalf("import finished before browser readback: %v", err)
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	if imports[0].Digest != incomingDigest || imports[0].Fetched != 0 || imports[0].Remaining != int64(len(content)) {
+		t.Fatalf("active import metadata: %+v", imports[0])
+	}
+	duplicate, cancelDuplicate := context.WithTimeout(ctx, 2*time.Second)
+	_, _, err = store.ImportModel(duplicate, admin, registry, incomingDir, pending.License, 1<<20)
+	cancelDuplicate()
+	if !errors.Is(err, fleet.ErrConflict) {
+		t.Fatalf("concurrent import: %v", err)
+	}
+	foreign, err := store.ModelImports(ctx, fleet.Identity{Tenant: "foreign", Actor: "other", Role: "operator"})
+	check(err)
+	if len(foreign) != 0 {
+		t.Fatalf("foreign imports: %+v", foreign)
+	}
+	if _, err := store.ModelImports(ctx, fleet.Identity{Tenant: admin.Tenant, Actor: "app", Role: "application"}); !errors.Is(err, fleet.ErrDenied) {
+		t.Fatalf("application accessed imports: %v", err)
+	}
 	live := register("live-cpu")
 	protected := []string{pack.Digest}
 	report(live.ID, live, fleet.Hardware{Engine: "fixture-llama", Device: "Fixture CPU", RAM: 1 << 30, Disk: 2 << 30,
@@ -100,15 +179,35 @@ func TestMySQLNodeWorkbench(t *testing.T) {
 	check(err)
 	check(store.Report(ctx, identity, instance.ID, fleet.PhaseReport{Epoch: live.Epoch, Session: session, From: "fetching", To: "loading",
 		Fetched: progress.Fetched}))
-	server := httptest.NewServer(New(store, nil, nil).Handler())
+	nodeRoutes := http.NewServeMux()
+	nodeRoutes.Handle("/", New(store, nil, nil).Handler())
+	nodeRoutes.HandleFunc("POST /fixture/complete-import", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+credential.Token {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		advance()
+		select {
+		case err := <-importResult:
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+		case <-r.Context().Done():
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	server := httptest.NewServer(nodeRoutes)
 	defer server.Close()
 	command := exec.CommandContext(ctx, "node", "../../scripts/nodes-browser.cjs")
-	command.Env = append(os.Environ(), "FLEET_NODES_ORIGIN="+server.URL, "FLEET_NODES_ADMIN="+credential.Token)
+	command.Env = append(os.Environ(), "FLEET_NODES_ORIGIN="+server.URL, "FLEET_NODES_ADMIN="+credential.Token, "FLEET_NODES_IMPORT="+incomingDigest)
 	output, err := command.CombinedOutput()
 	if err != nil {
 		t.Fatalf("node browser: %v\n%s", err, output)
 	}
 	t.Log(string(output))
+	check(<-blockResult)
 
 	scalingAdmin := fleet.Identity{Tenant: "scaling-workbench", Actor: "fleet-admin", Role: "admin"}
 	scalingCredential, err := store.Provision(ctx, scalingAdmin, time.Hour)

@@ -228,11 +228,7 @@ func importPackage(ctx context.Context, args []string) error {
 		return err
 	}
 	defer storage.Close()
-	value, progress, err := storage.Import(ctx, *source, *license, *bytes)
-	if err != nil {
-		return err
-	}
-	entry, err := store.RegisterImportedPack(ctx, identity, value, progress)
+	entry, progress, err := store.ImportModel(ctx, identity, storage, *source, *license, *bytes)
 	if err != nil {
 		return err
 	}

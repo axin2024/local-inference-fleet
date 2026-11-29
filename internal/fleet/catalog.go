@@ -230,14 +230,14 @@ type ImportReceipt struct {
 }
 
 func (s *Store) RegisterPack(ctx context.Context, i Identity, manifest warehouse.Manifest) (Pack, error) {
-	return s.registerPack(ctx, i, manifest, nil)
+	return registerPack(ctx, s.db, i, manifest, nil, false)
 }
 
 func (s *Store) RegisterImportedPack(ctx context.Context, i Identity, manifest warehouse.Manifest, progress warehouse.Progress) (Pack, error) {
-	return s.registerPack(ctx, i, manifest, &progress)
+	return registerPack(ctx, s.db, i, manifest, &progress, false)
 }
 
-func (s *Store) registerPack(ctx context.Context, i Identity, manifest warehouse.Manifest, progress *warehouse.Progress) (Pack, error) {
+func registerPack(ctx context.Context, source transactionSource, i Identity, manifest warehouse.Manifest, progress *warehouse.Progress, clearImport bool) (Pack, error) {
 	if !i.Can() {
 		return Pack{}, ErrDenied
 	}
@@ -261,9 +261,14 @@ func (s *Store) registerPack(ctx context.Context, i Identity, manifest warehouse
 		}
 		receipt = &raw
 	}
-	return transaction(ctx, s, func(tx *sql.Tx) (Pack, error) {
+	return transactionOn(ctx, source, func(tx *sql.Tx) (Pack, error) {
 		if _, _, err := lockTenant(ctx, tx, i.Tenant); err != nil {
 			return Pack{}, err
+		}
+		if clearImport {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM model_imports WHERE tenant=? AND digest=?`, i.Tenant, digest); err != nil {
+				return Pack{}, err
+			}
 		}
 		prior, err := packRow(ctx, tx, i.Tenant, digest)
 		if err == nil {
