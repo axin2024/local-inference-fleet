@@ -24,12 +24,28 @@ class ReplayEngine(BaseHTTPRequestHandler):
             self.send_error(400)
             return
         self.server.invocations += 1
-        message = json.loads(body)["messages"][0]["content"]
+        request = json.loads(body)
+        message = request["messages"][0]["content"]
         if message == "Reject this fixture request":
             self.send_error(503)
             return
         if message == "Hold the fixture slot":
             self.server.release_slot.wait(45)
+            return
+        if request.get("stream"):
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(b'data: {"choices":[{"delta":{"content":"First "}}]}\n\n')
+            self.wfile.flush()
+            time.sleep(2)
+            if message != "Interrupt this fixture stream":
+                try:
+                    self.wfile.write(b'data: {"choices":[{"delta":{"content":"second"}}]}\n\n'
+                                     b'data: {"choices":[],"usage":{"prompt_tokens":9,"completion_tokens":2}}\n\n'
+                                     b'data: [DONE]\n\n')
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
             return
         result = json.dumps({"choices": [{"message": {"content": "4"}}],
                              "usage": {"prompt_tokens": 9, "completion_tokens": 1}}).encode()

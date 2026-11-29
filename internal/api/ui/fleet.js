@@ -574,6 +574,8 @@ function resetSession() {
   for (const id of ['nodes', 'instances', 'packs', 'requests', 'hardware', 'benchmarks', 'timeline-events', 'batch-results', 'result', 'result-meta', 'usage', 'usage-range']) {
     byId(id).replaceChildren();
   }
+  set('result-status', '');
+  set('result-usage', '');
   for (const id of ['route-output', 'request-receipt', 'timeline-older', 'batch-retry', 'requests-older', 'instance-detail', 'sampling-chart', 'capacity-compare']) {
     byId(id).hidden = true;
   }
@@ -932,13 +934,27 @@ eventAction('route', 'submit', async () => {
   await loadRouteObservations(result);
 });
 
-async function readStream(response) {
+function inferenceDetails(model, version, stream, reservation, response) {
+  const header = name => response?.headers.get('X-Fleet-' + name);
+  const actualVersion = header('Model-Version');
+  const details = [
+    ['请求模型', model], ['请求版本', version || '按路由分配'], ['返回方式', stream ? '流式' : '一次返回'],
+    ['实际模型', header('Actual-Model') ?? (actualVersion ? model : null)], ['实际版本', actualVersion],
+    ['请求 ID', header('Request')], ['预留 ID', header('Reservation') ?? reservation],
+    ['节点 / 引擎', [header('Node'), header('Engine')].filter(Boolean).join(' / ') || null],
+    ['路由修订', header('Route-Revision')], ['质量评测', header('Evaluation')],
+  ];
+  byId('result-meta').replaceChildren(facts(details.filter(([, value]) => value != null)));
+}
+
+async function readStream(response, measure, signal) {
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
   let pending = '';
   let finished = false;
   try {
     for (;;) {
       const chunk = await reader.read();
+      signal.throwIfAborted();
       if (chunk.done) break;
       pending += chunk.value;
       let end;
@@ -953,7 +969,9 @@ async function readStream(response) {
           const item = JSON.parse(data);
           if (failed) throw new Error('生成中断 / ' + (item.type ?? '未知原因'));
           if (item.error) throw new Error(item.error.message ?? '生成端中断');
-          byId('result').append(item.choices?.[0]?.delta?.content ?? '');
+          const text = item.choices?.[0]?.delta?.content;
+          if (text) byId('result').append(text);
+          measure(item.usage);
         }
       }
     }
@@ -968,14 +986,24 @@ eventAction('prompt-form', 'submit', async () => {
   if (inference) return;
   inference = new AbortController();
   const current = inference;
+  const signal = AbortSignal.any([current.signal, auth.signal]);
   byId('cancel').disabled = false;
   set('result', '');
   set('result-meta', '');
+  set('result-status', '正在等待响应');
+  set('result-usage', '等待用量统计');
+  byId('inspect-request-id').value = '';
   byId('request-receipt').hidden = true;
   byId('infer-reservation-receipt').hidden = true;
   byId('infer-reservation-id').value = '';
   notice('');
   let reservation;
+  let measured = false;
+  const measure = usage => {
+    if (!usage || ![usage.prompt_tokens, usage.completion_tokens].every(value => Number.isSafeInteger(value) && value >= 0 && value <= 1048576)) return;
+    measured = true;
+    set('result-usage', `本次响应 · 输入 ${usage.prompt_tokens} Token · 生成 ${usage.completion_tokens} Token`);
+  };
   try {
     const stream = byId('stream').checked;
     const model = value('infer-model');
@@ -984,6 +1012,7 @@ eventAction('prompt-form', 'submit', async () => {
     const timeout = value('infer-timeout');
     const serviceClass = value('infer-class');
     const version = value('infer-version');
+    inferenceDetails(model, version, stream);
     const fallbacks = value('infer-fallbacks').split(',').map((item) => item.trim()).filter(Boolean);
     const headers = { 'X-Fleet-Timeout-Ms': timeout };
     if (serviceClass) {
@@ -998,7 +1027,7 @@ eventAction('prompt-form', 'submit', async () => {
       current.signal.throwIfAborted();
       headers['X-Fleet-Reservation'] = reservation;
       byId('infer-reservation-id').value = reservation;
-      set('result-meta', reservation);
+      inferenceDetails(model, version, stream, reservation);
     } else {
       if (fallbacks.length) throw new Error('请先指定可使用替代模型的服务等级');
       if (version) headers['X-Fleet-Version'] = version;
@@ -1008,27 +1037,39 @@ eventAction('prompt-form', 'submit', async () => {
       body: JSON.stringify({ model, messages: [{ role: 'user', content: prompt }], max_tokens: maxTokens, stream }),
     });
     byId('inspect-request-id').value = response.headers.get('X-Fleet-Request') ?? '';
-    set('result-meta', ['X-Fleet-Request', 'X-Fleet-Reservation', 'X-Fleet-Node', 'X-Fleet-Model-Version', 'X-Fleet-Engine', 'X-Fleet-Route-Revision', 'X-Fleet-Evaluation']
-      .map((header) => response.headers.get(header)).filter(Boolean).join(' · '));
-    if (stream) await readStream(response);
-    else set('result', (await response.json()).choices?.[0]?.message?.content ?? '');
+    inferenceDetails(model, version, stream, reservation, response);
+    if (stream) {
+      set('result-status', '正在接收流式输出');
+      await readStream(response, measure, signal);
+    } else {
+      const output = await response.json();
+      signal.throwIfAborted();
+      set('result', output.choices?.[0]?.message?.content ?? '');
+      measure(output.usage);
+    }
+    set('result-status', '已完成');
   } catch (error) {
-    if (inference === current && reservation) {
+    if (inference !== current) return;
+    if (reservation) {
       // A request may have been cancelled before the stream was attached.
       await json('/inference/reservations/' + reservation + '/cancel', {}).catch(() => {});
     }
-    if (inference === current && error.receipt) {
+    if (inference !== current) return;
+    if (error.receipt) {
       byId('infer-reservation-id').value = error.receipt.reservation_id;
       set('infer-reservation-receipt', JSON.stringify(error.receipt, null, 2));
       byId('infer-reservation-receipt').hidden = false;
       error.message = error.receipt.queue_reason || error.message;
     }
     if (error.name === 'AbortError') {
-      if (inference === current) notice('已停止接收');
+      set('result-status', '已停止接收');
+    } else {
+      set('result-status', byId('result').textContent ? '生成中断 · 已保留部分输出' : '生成失败');
+      throw error;
     }
-    else throw error;
   } finally {
     if (inference === current) {
+      if (!measured) set('result-usage', '本次响应未提供用量统计');
       inference = undefined;
       byId('cancel').disabled = true;
     }

@@ -92,7 +92,9 @@
           <label class="inline"><input type="checkbox" id="stream" checked>流式</label></div>
           <div class="row"><button>运行</button><button type="button" id="cancel" class="secondary" disabled>停止接收</button></div>
         </form></article>
-        <article><h2>返回内容</h2><p id="result-meta" class="muted"></p><pre id="result"></pre>
+        <article aria-labelledby="inference-result-title"><h2 id="inference-result-title">返回内容</h2>
+          <p id="result-status" role="status" class="muted"></p><div id="result-meta"></div>
+          <p id="result-usage" class="muted"></p><pre id="result" aria-label="模型输出"></pre>
           <form id="inspect-request" class="row"><label>请求 ID<input id="inspect-request-id" required pattern="[a-f0-9]{32}"></label><button type="submit" class="secondary">查询回执</button></form>
           <pre id="request-receipt" hidden></pre>
           <form id="infer-inspect-reservation" class="row"><label>预留 ID<input id="infer-reservation-id" required pattern="[a-f0-9]{32}"></label><button class="secondary">查看预留</button></form>
