@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory)][string]$MySQLBin,
-    [ValidateSet('Integration','Engine','Capacity','Upgrade')][string]$Scenario = 'Integration',
+    [ValidateSet('Integration','Engine','Capacity','Upgrade','Nodes')][string]$Scenario = 'Integration',
     [string]$Model,
     [string]$Candidate,
     [string]$Engine,
@@ -43,6 +43,7 @@ $variables = @{
 if ($Scenario -eq 'Upgrade') {
     $variables.FLEET_RESTORE_DSN = "fleet_test:$password@tcp(127.0.0.1:$port)/fleet_restore"
 }
+if ($Scenario -eq 'Nodes') { $variables.FLEET_TEST_NODE_BROWSER = '1' }
 $original = @{}
 $process = $null
 foreach ($item in $variables.Keys) { $original[$item] = [Environment]::GetEnvironmentVariable($item, 'Process') }
@@ -78,6 +79,9 @@ GRANT ALL ON fleet_restore.* TO 'fleet_test'@'127.0.0.1';
         if ($Scenario -eq 'Integration') {
             go test -count=1 -timeout 4m -v ./...
             if ($LASTEXITCODE -ne 0) { throw 'Fleet integration tests failed.' }
+        } elseif ($Scenario -eq 'Nodes') {
+            go test -count=1 -timeout 2m -v ./internal/api -run '^TestMySQLNodeWorkbench$'
+            if ($LASTEXITCODE -ne 0) { throw 'Fleet nodes browser test failed.' }
         } elseif ($Scenario -in 'Engine','Capacity') {
             if (!$Engine -or !$Model -or !$Candidate -or !$EngineVersion -or !$Evidence) {
                 throw 'Engine scenario requires Engine, EngineVersion, Model, Candidate and Evidence.'

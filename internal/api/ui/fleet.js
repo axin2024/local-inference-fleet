@@ -139,6 +139,36 @@ function facts(pairs) {
   return result;
 }
 
+function renderNodes() {
+  const root = byId('nodes');
+  const cards = nodes.map(node => {
+    const card = document.createElement('section');
+    card.dataset.node = node.id;
+    const title = document.createElement('h3');
+    title.textContent = node.id;
+    const hasHardware = Boolean(node.device);
+    const heartbeat = node.last_heartbeat ? document.createElement('time') : '暂无有效心跳记录';
+    if (heartbeat instanceof Node) {
+      heartbeat.dateTime = node.last_heartbeat;
+      heartbeat.textContent = date(node.last_heartbeat);
+    }
+    const status = node.retired ? '已退役' : node.available ? '在线' : node.last_heartbeat ? '心跳已过期' : '等待首次心跳';
+    card.append(title, facts([
+      ['状态', status], ['最近心跳', heartbeat],
+      ['节点调度', node.available ? '可进入候选' : '暂停进入候选'],
+      ['设备', node.device || '待上报'], ['引擎', node.engine || '待上报'],
+      ['CUDA', hasHardware ? (node.cuda ? '可用' : '不可用') : '待上报'],
+      ['内存预算', hasHardware ? bytes(node.ram_bytes) : '待上报'],
+      ['显存预算', hasHardware ? bytes(node.vram_bytes) : '待上报'],
+      ['磁盘空闲', hasHardware ? bytes(node.disk_free_bytes) : '待上报'],
+      ['分发预算', node.disk_budget_bytes == null ? '暂无预算记录' : bytes(node.disk_budget_bytes)],
+    ]));
+    return card;
+  });
+  root.replaceChildren(...cards);
+  if (!cards.length) root.textContent = '暂无节点';
+}
+
 function instanceDetails(item, focus = false) {
   selectedInstance = item?.id;
   byId('instance-detail').hidden = !item;
@@ -191,10 +221,7 @@ async function overview() {
   set('ready', ready.length);
   set('slots', ready.reduce((sum, item) => sum + item.slots - item.used_slots, 0));
   set('versions', packs.length);
-  table('nodes', ['节点', '状态', '设备', '内存预算', '显存预算', '磁盘空闲 / 分发预算', '最近心跳'], nodes.map((item) => [
-    item.id, item.available ? '在线' : item.retired ? '已退役' : '离线', item.device,
-    bytes(item.ram_bytes), bytes(item.vram_bytes), bytes(item.disk_free_bytes) + ' / ' + bytes(item.disk_budget_bytes), date(item.last_heartbeat),
-  ]));
+  renderNodes();
   table('instances', ['实例', '节点', '状态', '执行', '槽位', '探针 ms', '复用 / 下载', '操作'], instances.map((item) => [
     fleetButton(item.id, () => instanceDetails(item, true)), item.node, item.failure ? item.state + ' / ' + deploymentFailure(item) : item.state, item.execution,
     item.used_slots + ' / ' + item.slots, item.probe_ms, bytes(item.reused_bytes) + ' / ' + bytes(item.fetched_bytes), drainButton(item),
