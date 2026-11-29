@@ -376,12 +376,13 @@ class Rehearsal:
                 "window_ms", "cooldown_ms", "max_context", "tariff", "revision")
         config = {key: primary[key] for key in keys}
         self.api(tenant, "/api/capacity/pools/chat", config | {"nodes": ["first"]})
-        self.api(tenant, "/api/capacity/pools/quality", config | {"revision": 0, "nodes": ["spare"], "pack": pack["digest"]})
+        self.api(tenant, "/api/capacity/pools/quality", config | {"revision": 0, "nodes": ["spare"], "pack": pack["digest"],
+                 "tariff": {"revision": 1, "input_micros_per_million": 80000, "output_micros_per_million": 180000}})
         wait_until("alternate pack probe", lambda: any(i["state"] == "ready" and i["node"] == "spare"
                    for i in self.api(tenant, "/api/instances")[1]))
         cls = {"service_class_rev": 1, "enabled": True, "priority": "interactive", "max_queue_ms": 1800,
                "target_ttft_ms": 1000, "input_budget": 50000, "output_budget": 10000, "transfer_domain": "local",
-               "applications": ["app"], "pools": ["chat", "quality"], "fallbacks": []}
+               "applications": ["app", "other-app"], "pools": ["chat", "quality"], "fallbacks": []}
         self.api(tenant, "/api/capacity/classes/interactive", cls)
         tasks = [(1, 2), (3, 2), (1, 7), (4, 2), (3, 3), (2, 2), (3, 0), (1, 5), (1, 0), (4, 3), (2, 6), (4, 5)]
         samples = []
@@ -399,18 +400,40 @@ class Rehearsal:
                   for model in (MODEL, alternate)}
         self.report.update(substitution_samples=samples, substitution_scores_bps=scores, substitution_minimum_bps=7500)
         self.save()
-        approval = self.api(tenant, "/api/capacity/evaluations", {"primary_pack": primary["pack"], "alternate_pack": pack["digest"],
-                            "task": task, "transfer_domain": "local", "report_sha256": digest(samples), "samples": len(samples),
-                            "primary_score_bps": scores[MODEL], "alternate_score_bps": scores[alternate], "minimum_score_bps": 7500})[1]
+        pairs = [{"primary_reservation": row["outputs"][MODEL]["reservation"],
+                  "alternate_reservation": row["outputs"][alternate]["reservation"]} for row in samples]
+        terms = {"primary_pack": primary["pack"], "alternate_pack": pack["digest"], "task": task, "transfer_domain": "local",
+                 "report_sha256": digest(samples), "samples": len(samples), "primary_score_bps": scores[MODEL],
+                 "alternate_score_bps": scores[alternate], "minimum_score_bps": 7500, "applications": ["app"]}
+        crossed = [pair | {"alternate_reservation": pairs[(n + 1) % len(pairs)]["alternate_reservation"]} for n, pair in enumerate(pairs)]
+        bad_status, _ = self.api(tenant, "/api/capacity/evaluations", terms | {"comparison": {"pairs": crossed}}, expected=422)
+        approval = self.api(tenant, "/api/capacity/evaluations", terms | {"comparison": {"pairs": pairs}})[1]
+        expected = [sum(row["outputs"][model]["charge_micros"] for row in samples) for model in (MODEL, alternate)]
+        check([approval["comparison"][side]["charge_micros"] for side in ("primary", "alternate")] == expected and
+              approval["approved_models"] == [alternate], "database comparison did not return the measured costs and approved model")
         self.api(tenant, "/api/capacity/classes/interactive", cls | {"service_class_rev": 2, "fallbacks": [approval["evaluation_id"]]})
+        saved = next(e for e in self.api(tenant, "/api/capacity")[1]["evaluations"] if e["evaluation_id"] == approval["evaluation_id"])
+        check(saved == approval, "evaluation readback differs from the approval receipt")
+        case = {"id": "switch", "tenant": tenant, "class": "interactive", "action": "complete", "capture": True,
+                "prompt": "What is 2 plus 2? Reply with the single digit only.", "task": task}
+        original_app = self.app[tenant]
+        self.app[tenant] = self.credential(tenant, "other-app", "application")
+        try:
+            unauthorized = self.run_request(case | {"fallbacks": [alternate]}, "switch-wrong-application")
+            check(unauthorized["http"] == 422, "an application outside the evaluation scope could reserve the alternative")
+        finally:
+            self.app[tenant] = original_app
+        self.report.update(substitution_approval=approval, mismatched_task_pair_http=bad_status, unauthorized_application=unauthorized)
+        self.save()
+        if os.getenv("FLEET_EVAL_BROWSER") == "1":
+            subprocess.run(["node", "scripts/evaluation-browser.cjs", str(self.output)], check=True, timeout=70,
+                           env=os.environ | {"FLEET_BROWSER_ORIGIN": self.origin, "FLEET_BROWSER_ADMIN": self.admin[tenant]})
         process = self.processes[f"{tenant}-first"]
         close_process(process)
         self.api(tenant, "/api/nodes/first/retire", {"epoch": 1})
-        case = {"id": "switch", "tenant": tenant, "class": "interactive", "action": "complete", "capture": True,
-                "prompt": "What is 2 plus 2? Reply with the single digit only.", "task": task}
         refused = self.run_request(case, "switch-denied")
         fallback = self.run_request(case | {"fallbacks": [alternate]}, "switch-allowed")
-        self.report.update(substitution_approval=approval, no_fallback=refused, allowed_fallback=fallback)
+        self.report.update(no_fallback=refused, allowed_fallback=fallback)
         self.save()
         check(refused["http"] == 429 and refused["reservation_state"] == "rejected" and
               fallback.get("fallback") == approval["evaluation_id"] and

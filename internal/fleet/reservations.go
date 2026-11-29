@@ -220,7 +220,7 @@ func (s *Store) Reserve(ctx context.Context, i Identity, key string, input Reser
 		if primary.Name == "" {
 			return Reservation{}, fmt.Errorf("%w: no primary pool fits the class and context", ErrContext)
 		}
-		alternatives, err := allowedAlternatives(ctx, tx, i.Tenant, c, primary, pools, input)
+		alternatives, err := allowedAlternatives(ctx, tx, i, c, primary, pools, input)
 		if err != nil {
 			return Reservation{}, err
 		}
@@ -265,15 +265,16 @@ func (s *Store) Reserve(ctx context.Context, i Identity, key string, input Reser
 	})
 }
 
-func allowedAlternatives(ctx context.Context, tx *sql.Tx, tenant string, c ServiceClass, primary CapacityPool,
+func allowedAlternatives(ctx context.Context, tx *sql.Tx, i Identity, c ServiceClass, primary CapacityPool,
 	pools []CapacityPool, input ReservationInput) ([]poolAlternative, error) {
 	approved := make(map[string]string, len(c.Fallbacks))
 	for _, id := range c.Fallbacks {
-		value, err := fetchEvaluation(ctx, tx, tenant, id)
+		value, err := fetchEvaluation(ctx, tx, i.Tenant, id)
 		if err != nil {
 			return nil, err
 		}
-		if value.RevokedAt == nil && value.Domain == c.Domain && value.Primary == primary.Pack && value.Task == input.Task {
+		if value.RevokedAt == nil && value.Domain == c.Domain && value.Primary == primary.Pack && value.Task == input.Task &&
+			(len(value.Applications) == 0 || slices.Contains(value.Applications, i.Actor)) {
 			approved[value.Alternate] = id
 		}
 	}
@@ -302,7 +303,8 @@ func (s *Store) AttachReservation(ctx context.Context, i Identity, id string, x 
 	if !instanceID.MatchString(id) {
 		return Request{}, ErrMissing
 	}
-	if !warehouse.ValidDigest(x.Digest) || x.Context < 1 || x.MaxTokens < 1 || x.Version != "" {
+	if !warehouse.ValidDigest(x.Digest) || (x.ComparisonHash != "" && !warehouse.ValidDigest(x.ComparisonHash)) ||
+		x.Context < 1 || x.MaxTokens < 1 || x.Version != "" {
 		return Request{}, ErrInvalid
 	}
 	return transaction(ctx, s, func(tx *sql.Tx) (Request, error) {
@@ -345,8 +347,9 @@ func (s *Store) AttachReservation(ctx context.Context, i Identity, id string, x 
 		}
 		requestID := randomHex(16)
 		_, err = tx.ExecContext(ctx, `INSERT INTO inference_requests(tenant,id,actor,dedupe_key,input_digest,model,requested_version,
-			context_tokens,max_tokens,streaming,state,deadline,pack) VALUES(?,?,?,?,?,?,'',?,?,?,'queued',?,?)`, i.Tenant,
-			requestID, i.Actor, "reservation:"+id, x.Digest, x.Model, x.Context, x.MaxTokens, x.Streaming, r.Expires, pool.Pack)
+			context_tokens,max_tokens,streaming,state,deadline,pack,evaluation_input_digest)
+			VALUES(?,?,?,?,?,?,'',?,?,?,'queued',?,?,NULLIF(?,''))`, i.Tenant,
+			requestID, i.Actor, "reservation:"+id, x.Digest, x.Model, x.Context, x.MaxTokens, x.Streaming, r.Expires, pool.Pack, x.ComparisonHash)
 		if err != nil {
 			return Request{}, conflict(err)
 		}

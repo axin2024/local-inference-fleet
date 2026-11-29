@@ -112,6 +112,14 @@ func (s *Server) infer(w http.ResponseWriter, r *http.Request, i fleet.Identity)
 		entry, err = s.store.Enqueue(r.Context(), i, submission)
 	} else {
 		submission.Digest = warehouse.Digest(body)
+		comparison := chat
+		comparison.Model, comparison.Stream, comparison.StreamOptions = "", false, nil
+		encoded, err := json.Marshal(comparison)
+		if err != nil {
+			problem(w, fleet.ErrInvalid)
+			return
+		}
+		submission.ComparisonHash = warehouse.Digest(encoded)
 		entry, err = s.store.AttachReservation(r.Context(), i, reservation, submission)
 	}
 	if err != nil {

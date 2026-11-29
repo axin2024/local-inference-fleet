@@ -16,14 +16,15 @@ import (
 var dedupeKey = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,95}$`)
 
 type Submission struct {
-	Deduplication string
-	Digest        string
-	Model         string
-	Version       string
-	Context       int
-	MaxTokens     int
-	Streaming     bool
-	Timeout       time.Duration
+	Deduplication  string
+	Digest         string
+	ComparisonHash string
+	Model          string
+	Version        string
+	Context        int
+	MaxTokens      int
+	Streaming      bool
+	Timeout        time.Duration
 }
 
 type Request struct {

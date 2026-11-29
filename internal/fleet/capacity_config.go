@@ -77,18 +77,21 @@ type ServiceClass struct {
 }
 
 type Evaluation struct {
-	ID           string     `json:"evaluation_id"`
-	Primary      string     `json:"primary_pack"`
-	Alternate    string     `json:"alternate_pack"`
-	Task         string     `json:"task"`
-	Domain       string     `json:"transfer_domain"`
-	Report       string     `json:"report_sha256"`
-	Samples      int        `json:"samples"`
-	PrimaryBPS   int        `json:"primary_score_bps"`
-	AlternateBPS int        `json:"alternate_score_bps"`
-	MinBPS       int        `json:"minimum_score_bps"`
-	ApprovedBy   string     `json:"approved_by"`
-	RevokedAt    *time.Time `json:"revoked_at"`
+	ID             string                `json:"evaluation_id"`
+	Primary        string                `json:"primary_pack"`
+	Alternate      string                `json:"alternate_pack"`
+	Task           string                `json:"task"`
+	Domain         string                `json:"transfer_domain"`
+	Report         string                `json:"report_sha256"`
+	Samples        int                   `json:"samples"`
+	PrimaryBPS     int                   `json:"primary_score_bps"`
+	AlternateBPS   int                   `json:"alternate_score_bps"`
+	MinBPS         int                   `json:"minimum_score_bps"`
+	Applications   []string              `json:"applications,omitempty"`
+	ApprovedModels []string              `json:"approved_models,omitempty"`
+	Comparison     *EvaluationComparison `json:"comparison,omitempty"`
+	ApprovedBy     string                `json:"approved_by"`
+	RevokedAt      *time.Time            `json:"revoked_at"`
 }
 
 func readDocument[T any](row scanner) (T, error) {
@@ -341,18 +344,27 @@ func (s *Store) ApproveSubstitution(ctx context.Context, i Identity, e Evaluatio
 	if !warehouse.ValidDigest(e.Primary) || !warehouse.ValidDigest(e.Alternate) || e.Primary == e.Alternate ||
 		!warehouse.ValidID(e.Task) || !warehouse.ValidID(e.Domain) || !warehouse.ValidDigest(e.Report) ||
 		e.Samples < 10 || e.MinBPS < 1 || e.PrimaryBPS < e.MinBPS || e.AlternateBPS < e.MinBPS ||
-		e.PrimaryBPS > 10000 || e.AlternateBPS > 10000 {
+		e.PrimaryBPS > 10000 || e.AlternateBPS > 10000 || !unique(e.Applications, 128, warehouse.ValidID) {
 		return Evaluation{}, ErrInvalid
 	}
 	return transaction(ctx, s, func(tx *sql.Tx) (Evaluation, error) {
 		if _, _, err := lockTenant(ctx, tx, i.Tenant); err != nil {
 			return Evaluation{}, err
 		}
-		for _, pack := range []string{e.Primary, e.Alternate} {
-			if _, err := packRow(ctx, tx, i.Tenant, pack); err != nil {
+		if _, err := packRow(ctx, tx, i.Tenant, e.Primary); err != nil {
+			return Evaluation{}, err
+		}
+		alternate, err := packRow(ctx, tx, i.Tenant, e.Alternate)
+		if err != nil {
+			return Evaluation{}, err
+		}
+		if e.Comparison != nil {
+			e.Comparison, err = compareEvaluation(ctx, tx, i.Tenant, e)
+			if err != nil {
 				return Evaluation{}, err
 			}
 		}
+		e.ApprovedModels = []string{alternate.Manifest.Model}
 		e.ID, e.ApprovedBy, e.RevokedAt = randomHex(16), i.Actor, nil
 		report, err := document(e)
 		if err != nil {

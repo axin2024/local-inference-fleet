@@ -27,6 +27,7 @@ let batchRetries = new Map();
 let capacityView;
 let capacityFair = [];
 let scalingPolicy;
+let selectedEvaluation;
 let scalingAction;
 let selectedInstance;
 let instances = [];
@@ -436,9 +437,11 @@ function renderCapacity() {
   renderSampling();
   table('capacity-fair', ['调度组', '窗口', '权重', '获准请求'], capacityFair.map((w) => [w.group, w.window_sequence, w.weight, w.admitted]));
   table('capacity-evaluations', ['评估', '任务 / 域', '样本', '主 / 替代 / 门槛（基点）', '状态', '操作'], record.evaluations.map((e) => [
-    e.evaluation_id, e.task + ' / ' + e.transfer_domain, e.samples, [e.primary_score_bps, e.alternate_score_bps, e.minimum_score_bps].join(' / '),
+    fleetButton(e.evaluation_id, () => showEvaluation(e, true)), e.task + ' / ' + e.transfer_domain, e.samples,
+    [e.primary_score_bps, e.alternate_score_bps, e.minimum_score_bps].join(' / '),
     e.revoked_at ? '已撤销' : '已生效', evaluationAction(e),
   ]));
+  if (selectedEvaluation) showEvaluation(record.evaluations.find(item => item.evaluation_id === selectedEvaluation));
 }
 
 const scalingLabels = {expand: '扩容', drain: '缩容排空', backoff: '退避'};
@@ -596,6 +599,42 @@ function evaluationAction(e) {
   return button;
 }
 
+function showEvaluation(e, focus = false) {
+  selectedEvaluation = e?.evaluation_id;
+  const panel = byId('evaluation-detail');
+  panel.hidden = !e;
+  if (!e) return;
+  const comparison = e.comparison;
+  const primary = capacityView.pools.find(pool => pool.pack === e.primary_pack);
+  const alternate = capacityView.pools.find(pool => pool.pack === e.alternate_pack);
+  const activeClasses = capacityView.service_classes.filter(service => service.enabled && list(service.fallbacks).includes(e.evaluation_id));
+  const heading = document.createElement('h3');
+  heading.textContent = e.task + ' · ' + e.samples + ' 组';
+  panel.replaceChildren(heading, facts([
+    ['评估编号', e.evaluation_id], ['状态', e.revoked_at ? '已撤销' : '已生效'], ['批准人', e.approved_by],
+    ['报告 SHA-256', e.report_sha256], ['任务集 SHA-256', comparison?.task_set_sha256],
+    ['获准应用', list(e.applications).join('、') || '按所属服务等级的应用范围'],
+    ['关联服务等级', activeClasses.map(service => `${service.service_class} v${service.service_class_rev}`).join('、') || '未关联'],
+    ['获准替代模型', list(e.approved_models).join('、') || alternate?.model || e.alternate_pack],
+  ]));
+  const grid = document.createElement('div');
+  grid.className = 'split';
+  for (const [label, model, pack, score, usage] of [
+    ['主模型', primary?.model, e.primary_pack, e.primary_score_bps, comparison?.primary],
+    ['替代模型', list(e.approved_models)[0] || alternate?.model, e.alternate_pack, e.alternate_score_bps, comparison?.alternate],
+  ]) {
+    const entry = document.createElement('div');
+    const title = document.createElement('h3');
+    title.textContent = label + (model ? ` · ${model}` : '');
+    entry.append(title, facts([['模型包', pack], ['质量得分', `${(score / 100).toFixed(2)}%`],
+      ['实耗输入 / 输出 Token', usage ? `${usage.prompt_tokens} / ${usage.generated_tokens}` : '未记录'],
+      ['实测费用合计', usage ? `${usage.charge_micros} 微单位` : '未记录实测费用']]));
+    grid.append(entry);
+  }
+  panel.append(grid);
+  if (focus) panel.focus();
+}
+
 function updateConfigType() {
   const named = ['pools', 'classes'].includes(value('capacity-type'));
   byId('capacity-name-label').hidden = !named;
@@ -614,7 +653,8 @@ function loadCapacityConfig() {
       input_budget: 50000, output_budget: 10000, transfer_domain: 'local', applications: [], pools: [], fallbacks: [] },
     profiles: { pack: '', engine: '', device: '', source: 'estimated', slots: 1, samples: 0 },
     evaluations: { primary_pack: '', alternate_pack: '', task: 'chat', transfer_domain: 'local', report_sha256: '',
-      samples: 0, primary_score_bps: 0, alternate_score_bps: 0, minimum_score_bps: 0 },
+      samples: 0, primary_score_bps: 0, alternate_score_bps: 0, minimum_score_bps: 0, applications: [],
+      comparison: {pairs: [{primary_reservation: '', alternate_reservation: ''}]} },
   };
   const prior = kind === 'pools' ? capacityView?.pools.find((p) => p.pool === name) :
     kind === 'classes' ? capacityView?.service_classes.find((c) => c.service_class === name) : undefined;
@@ -739,6 +779,7 @@ function resetSession() {
   instances = [];
   selectedInstance = undefined;
   scalingPolicy = undefined;
+  selectedEvaluation = undefined;
   scalingAction = undefined;
   pendingBatch = undefined;
   pendingRoute = undefined;
@@ -776,8 +817,8 @@ function resetSession() {
   for (const id of ['plan-pool', 'capacity-outstanding', 'capacity-pools', 'capacity-classes', 'capacity-profiles', 'capacity-reservations',
     'capacity-actions', 'capacity-windows', 'capacity-fair', 'capacity-evaluations', 'plan-meta', 'plan-result', 'plan-actions']) byId(id).replaceChildren();
   for (const id of ['capacity-reservation', 'infer-reservation-receipt', 'export-plan', 'legacy-adopt', 'legacy-result']) byId(id).hidden = true;
-  for (const id of ['service-policy', 'scaling-policy', 'scaling-action-detail']) byId(id).hidden = true;
-  for (const id of ['service-policy-class', 'service-policy-current', 'scaling-policy-pool', 'scaling-policy-revision', 'scaling-action-detail']) byId(id).replaceChildren();
+  for (const id of ['service-policy', 'scaling-policy', 'scaling-action-detail', 'evaluation-detail']) byId(id).hidden = true;
+  for (const id of ['service-policy-class', 'service-policy-current', 'scaling-policy-pool', 'scaling-policy-revision', 'scaling-action-detail', 'evaluation-detail']) byId(id).replaceChildren();
   set('capacity-reservation', '');
   set('infer-reservation-receipt', '');
   set('legacy-result', '');
