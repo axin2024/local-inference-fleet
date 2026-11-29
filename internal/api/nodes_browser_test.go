@@ -169,8 +169,9 @@ func TestMySQLNodeWorkbench(t *testing.T) {
 	}
 	live := register("live-cpu")
 	protected := []string{pack.Digest}
-	report(live.ID, live, fleet.Hardware{Engine: "fixture-llama", Device: "Fixture CPU", RAM: 1 << 30, Disk: 2 << 30,
-		ProtectedPacks: &protected})
+	liveHardware := fleet.Hardware{Engine: "fixture-llama", Device: "Fixture CPU", RAM: 1 << 30, Disk: 2 << 30,
+		ProtectedPacks: &protected}
+	report(live.ID, live, liveHardware)
 	instance, err := store.Deploy(ctx, admin, fleet.Deployment{Node: live.ID, Epoch: live.Epoch, Pack: pack.Digest, AllowCPU: true})
 	check(err)
 	identity := fleet.Identity{Tenant: admin.Tenant, Actor: live.ID, Role: "node"}
@@ -181,6 +182,17 @@ func TestMySQLNodeWorkbench(t *testing.T) {
 		Fetched: progress.Fetched}))
 	nodeRoutes := http.NewServeMux()
 	nodeRoutes.Handle("/", New(store, nil, nil).Handler())
+	nodeRoutes.HandleFunc("POST /fixture/engine-tick", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+credential.Token {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		if err := reportScalingNode(r.Context(), store, identity, session, liveHardware); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
 	nodeRoutes.HandleFunc("POST /fixture/complete-import", func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer "+credential.Token {
 			w.WriteHeader(http.StatusForbidden)
@@ -201,13 +213,19 @@ func TestMySQLNodeWorkbench(t *testing.T) {
 	server := httptest.NewServer(nodeRoutes)
 	defer server.Close()
 	command := exec.CommandContext(ctx, "node", "../../scripts/nodes-browser.cjs")
-	command.Env = append(os.Environ(), "FLEET_NODES_ORIGIN="+server.URL, "FLEET_NODES_ADMIN="+credential.Token, "FLEET_NODES_IMPORT="+incomingDigest)
+	command.Env = append(os.Environ(), "FLEET_NODES_ORIGIN="+server.URL, "FLEET_NODES_ADMIN="+credential.Token,
+		"FLEET_NODES_IMPORT="+incomingDigest, "FLEET_NODES_LIFECYCLE_INSTANCE="+instance.ID)
 	output, err := command.CombinedOutput()
 	if err != nil {
 		t.Fatalf("node browser: %v\n%s", err, output)
 	}
 	t.Log(string(output))
 	check(<-blockResult)
+	completed, err := store.Instance(ctx, admin, instance.ID)
+	check(err)
+	if completed.State != "evicted" || completed.ProbeMS == nil || *completed.ProbeMS != 5 || completed.Active != 0 {
+		t.Fatalf("unexpected lifecycle readback: %+v", completed)
+	}
 
 	scalingAdmin := fleet.Identity{Tenant: "scaling-workbench", Actor: "fleet-admin", Role: "admin"}
 	scalingCredential, err := store.Provision(ctx, scalingAdmin, time.Hour)

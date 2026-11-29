@@ -4,6 +4,64 @@ const assert = require('node:assert/strict');
 const { join } = require('node:path');
 const { chromium } = require(process.env.FLEET_TEST_PLAYWRIGHT || 'playwright');
 
+async function checkLifecycle(browser, origin, token) {
+  const id = process.env.FLEET_NODES_LIFECYCLE_INSTANCE;
+  assert.match(id, /^[a-f0-9]{32}$/);
+  const evidence = process.env.FLEET_NODE_EVIDENCE;
+  const screens = [];
+  for (const width of [1440, 390]) {
+    const page = await browser.newPage({viewport: {width, height: 900}, locale: 'zh-CN'});
+    page.setDefaultTimeout(8000);
+    await page.goto(origin);
+    await page.locator('#credential').fill(token);
+    await page.locator('#connect button').press('Enter');
+    const instance = page.locator('#instances').getByRole('button', {name: id, exact: true});
+    await instance.press('Enter');
+    screens.push({width, page, instance});
+  }
+
+  async function checkState({width, page}, phase, label, probe) {
+    const detail = page.locator('#instance-detail');
+    await detail.getByText(label, {exact: true}).waitFor();
+    await detail.getByText(probe, {exact: true}).waitFor();
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+    if (evidence) await detail.screenshot({path: join(evidence, `lifecycle-${phase}-${width}.png`)});
+  }
+
+  const advance = async () => {
+    const response = await screens[0].page.request.post(`${origin}/fixture/engine-tick`, {headers: {Authorization: `Bearer ${token}`}});
+    assert.equal(response.status(), 204);
+  };
+  for (const screen of screens) await checkState(screen, 'loading', '启动中，等待探针', '暂无探针结果');
+  await advance();
+  for (const screen of screens) {
+    await screen.page.locator('#reload').press('Enter');
+    await checkState(screen, 'ready', '探针通过，已就绪', '5 ms');
+  }
+
+  const {page, instance} = screens[1];
+  const row = instance.locator('xpath=ancestor::tr');
+  const drain = page.waitForResponse(response => response.url().endsWith(`/api/instances/${id}/drain`));
+  await row.getByRole('button', {name: '停止接收新请求', exact: true}).press('Enter');
+  const drained = await drain;
+  assert.equal(drained.status(), 200);
+  assert.equal((await drained.json()).state, 'draining');
+  for (const screen of screens) {
+    if (screen.page !== page) await screen.page.locator('#reload').press('Enter');
+    await checkState(screen, 'draining', '停止接单，排空中', '5 ms');
+  }
+
+  await advance();
+  for (const screen of screens) {
+    await screen.page.locator('#reload').press('Enter');
+    await checkState(screen, 'stopped', '引擎已停止', '5 ms');
+    await screen.page.locator('#instance-detail').getByText('实例未就绪', {exact: true}).waitFor();
+    await screen.page.close();
+  }
+  console.log(JSON.stringify({id, widths: screens.map(screen => screen.width), probe_ms: 5,
+    states: ['loading', 'ready', 'draining', 'evicted']}));
+}
+
 async function run() {
   const origin = process.env.FLEET_NODES_ORIGIN;
   const token = process.env.FLEET_NODES_ADMIN;
@@ -93,6 +151,7 @@ async function run() {
       await page.close();
       console.log(`${width}px verified node health, protected cache digest, active import and durable receipt`);
     }
+    await checkLifecycle(browser, origin, token);
   } finally {
     await browser.close();
   }

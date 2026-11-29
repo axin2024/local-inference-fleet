@@ -275,6 +275,9 @@ async function pollImports() {
   }
 }
 
+const instanceStates = {pending: '等待节点领取', fetching: '拉取模型', loading: '启动中，等待探针', ready: '探针通过，已就绪',
+  draining: '停止接单，排空中', evicting: '正在停止引擎', evicted: '引擎已停止', failed: '启动失败'};
+
 function instanceDetails(item, focus = false) {
   selectedInstance = item?.id;
   byId('instance-detail').hidden = !item;
@@ -291,8 +294,8 @@ function instanceDetails(item, focus = false) {
     byId('route-detail').focus();
   }) : undefined;
   const values = [
-    ['节点', item.node], ['最近心跳', date(scope?.last_heartbeat)], ['实例状态', item.state], ['调度条件', eligibility],
-    ['探针耗时', item.probe_ms == null ? '暂无探针结果' : `${item.probe_ms} ms`],
+    ['节点', item.node], ['最近心跳', date(scope?.last_heartbeat)], ['实例状态', instanceStates[item.state] ?? item.state], ['调度条件', eligibility],
+    ['最近探针耗时', item.probe_ms == null ? '暂无探针结果' : `${item.probe_ms} ms`],
     ['模型版本', pack?.manifest.version], ['模型包摘要', item.pack], ['执行方式', item.execution],
     ['已确认复用 / 拉取', confirmedTransfer(item)], ['失败原因', item.failure ? deploymentFailure(item) : '—'],
   ];
@@ -329,7 +332,8 @@ async function overview() {
   set('versions', packs.length);
   renderNodes();
   table('instances', ['实例', '节点', '状态', '执行', '槽位', '探针 ms', '已确认复用 / 拉取', '操作'], instances.map((item) => [
-    fleetButton(item.id, () => instanceDetails(item, true)), item.node, item.failure ? item.state + ' / ' + deploymentFailure(item) : item.state, item.execution,
+    fleetButton(item.id, () => instanceDetails(item, true)), item.node,
+    [instanceStates[item.state] ?? item.state, item.failure ? deploymentFailure(item) : ''].filter(Boolean).join(' / '), item.execution,
     item.used_slots + ' / ' + item.slots, item.probe_ms, confirmedTransfer(item), drainButton(item),
   ]));
   if (selectedInstance) instanceDetails(instances.find(item => item.id === selectedInstance));
