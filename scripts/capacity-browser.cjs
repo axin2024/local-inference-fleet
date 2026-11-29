@@ -128,7 +128,8 @@ async function compareDuringQueue(browser, env) {
       const detail = page.locator('#capacity-reservation');
       await page.waitForFunction(() => document.activeElement.id === 'capacity-reservation');
       const facts = await detail.innerText();
-      for (const displayed of [queued, observed.request_id, observed.pool, '等待主资源池准入', '20000 ms', '4096 / 256 Token']) {
+      for (const displayed of [queued, observed.request_id, observed.pool, '等待主资源池准入', '20000 ms', '4096 / 256 Token',
+        '请求已等', '预计等待', '暂无可用时间估计', '权重 60 / 100', '保护 6 / 10 个接单名额']) {
         assert.ok(facts.includes(displayed), displayed);
       }
       if (env.FLEET_TEST_BROWSER_EVIDENCE) await detail.screenshot({

@@ -262,6 +262,12 @@ def run(args):
                   "restored_attempts": int(attempts), "dispatch_count": engine.invocations, "backend": "local recorded HTTP fixture",
                   "preflight": preview, "recovered_reservation": cancelled, "replay_trace_sha256": plan["trace_sha256"]}
         if browser_script:
+            cli(current, "provision", "-tenant", "upgrade-companion", "-actor", "fair-fixture", "-role", "admin",
+                extra={"FLEET_MYSQL_DSN": restore_dsn})
+            scheduler_group = root / "scheduler-group.json"
+            scheduler_group.write_text(json.dumps({"group": "upgrade-acceptance", "dispatch_limit_per_second": 10,
+                "members": [{"tenant": "upgrade", "weight": 60}, {"tenant": "upgrade-companion", "weight": 40}]}), encoding="utf-8")
+            cli(current, "fair-group", "-file", scheduler_group, extra={"FLEET_MYSQL_DSN": restore_dsn})
             wait_until("scaling sample after controller restart", lambda: any(
                 row["window_start"] > prior_windows[0]["window_start"] for row in api(restored_origin, "/api/capacity", admin)["windows"]), 20)
             profiles = []

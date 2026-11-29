@@ -250,6 +250,7 @@ func TestFairDispatchMySQL(t *testing.T) {
 	defer s.Close()
 	members := []FairMember{{Tenant: "fair-east", Weight: 60}, {Tenant: "fair-west", Weight: 40}}
 	now := time.Now().UTC().Truncate(time.Millisecond)
+	queued := map[string]Reservation{}
 	for _, m := range members {
 		a := Identity{Tenant: m.Tenant, Actor: "admin", Role: "admin"}
 		_, err := s.Provision(ctx, a, time.Hour)
@@ -270,9 +271,11 @@ func TestFairDispatchMySQL(t *testing.T) {
 		r, err := s.Reserve(ctx, app, "sustained-backlog", ReservationInput{Class: "interactive", Model: "demo", InputTokens: 100,
 			MaxOutput: 20, Deadline: now.Add(time.Minute)})
 		must(t, err)
-		_, err = s.AttachReservation(ctx, app, r.ID, Submission{Model: "demo", Context: 80, MaxTokens: 18,
+		request, err := s.AttachReservation(ctx, app, r.ID, Submission{Model: "demo", Context: 80, MaxTokens: 18,
 			Digest: warehouse.Digest([]byte("sustained")), Streaming: true})
 		must(t, err)
+		r.State, r.RequestID = "queued", request.ID
+		queued[m.Tenant] = r
 	}
 	must(t, s.ConfigureFairGroup(ctx, FairGroup{ID: "acceptance", Limit: 10, Members: members}))
 	grant := func(tenant string, at time.Time) error {
@@ -310,6 +313,18 @@ func TestFairDispatchMySQL(t *testing.T) {
 			}
 		}
 		report[m.Tenant] = windows
+		observation := now.Add(19*time.Second + 250*time.Millisecond)
+		state, err := transaction(ctx, s, func(tx *sql.Tx) (*ReservationQueue, error) {
+			return reservationQueue(ctx, tx, m.Tenant, queued[m.Tenant], observation)
+		})
+		must(t, err)
+		if state.Fair == nil || state.Fair.Weight != m.Weight || state.Fair.Weights != 100 || state.Fair.Admitted != m.Weight/10 ||
+			state.Fair.Share != m.Weight/10 || state.WaitedMS <= 0 || state.Reason != "fair-window" || state.NextCheck == nil ||
+			state.NextCheck.Sub(observation) != 750*time.Millisecond {
+			t.Fatalf("wrong reservation fairness estimate for %s: %+v, share %+v", m.Tenant, state, state.Fair)
+		}
+		t.Logf("%s: waited %d ms, weight %d/100, %d of %d protected grants used, fairness recheck in 750 ms", m.Tenant,
+			state.WaitedMS, state.Fair.Weight, state.Fair.Admitted, state.Fair.Limit)
 	}
 	if filepath := os.Getenv("FLEET_FAIR_EVIDENCE"); filepath != "" {
 		data, err := json.MarshalIndent(report, "", "  ")

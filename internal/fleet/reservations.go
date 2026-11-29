@@ -23,30 +23,31 @@ type ReservationInput struct {
 }
 
 type Reservation struct {
-	ID             string      `json:"reservation_id"`
-	Actor          string      `json:"actor"`
-	Class          string      `json:"service_class"`
-	ClassRevision  uint64      `json:"service_class_rev"`
-	Pool           string      `json:"pool"`
-	PoolRevision   uint64      `json:"pool_revision"`
-	Model          string      `json:"model"`
-	Task           string      `json:"task"`
-	InputTokens    int         `json:"input_tokens"`
-	OutputTokens   int         `json:"max_output_tokens"`
-	State          string      `json:"state"`
-	Reason         string      `json:"queue_reason"`
-	ActualPool     string      `json:"actual_pool,omitempty"`
-	ActualRevision *uint64     `json:"actual_pool_revision,omitempty"`
-	Evaluation     string      `json:"evaluation_id,omitempty"`
-	RequestID      string      `json:"request_id,omitempty"`
-	SwitchAfter    time.Time   `json:"primary_queue_deadline"`
-	Expires        time.Time   `json:"expires_at"`
-	Created        time.Time   `json:"created_at"`
-	Released       *time.Time  `json:"released_at"`
-	MaxFeeMicros   *uint64     `json:"max_fee_micros,omitempty"`
-	PrimaryQuote   *uint64     `json:"primary_fee_estimate_micros,omitempty"`
-	Usage          *UsageSlice `json:"usage,omitempty"`
-	Replayed       bool        `json:"replayed,omitempty"`
+	ID             string            `json:"reservation_id"`
+	Actor          string            `json:"actor"`
+	Class          string            `json:"service_class"`
+	ClassRevision  uint64            `json:"service_class_rev"`
+	Pool           string            `json:"pool"`
+	PoolRevision   uint64            `json:"pool_revision"`
+	Model          string            `json:"model"`
+	Task           string            `json:"task"`
+	InputTokens    int               `json:"input_tokens"`
+	OutputTokens   int               `json:"max_output_tokens"`
+	State          string            `json:"state"`
+	Reason         string            `json:"queue_reason"`
+	ActualPool     string            `json:"actual_pool,omitempty"`
+	ActualRevision *uint64           `json:"actual_pool_revision,omitempty"`
+	Evaluation     string            `json:"evaluation_id,omitempty"`
+	RequestID      string            `json:"request_id,omitempty"`
+	SwitchAfter    time.Time         `json:"primary_queue_deadline"`
+	Expires        time.Time         `json:"expires_at"`
+	Created        time.Time         `json:"created_at"`
+	Released       *time.Time        `json:"released_at"`
+	MaxFeeMicros   *uint64           `json:"max_fee_micros,omitempty"`
+	PrimaryQuote   *uint64           `json:"primary_fee_estimate_micros,omitempty"`
+	Usage          *UsageSlice       `json:"usage,omitempty"`
+	Queue          *ReservationQueue `json:"queue,omitempty"`
+	Replayed       bool              `json:"replayed,omitempty"`
 	digest         string
 	alternatives   []poolAlternative
 }
@@ -137,6 +138,12 @@ func (s *Store) Reservation(ctx context.Context, i Identity, id string) (Reserva
 		}
 		if err := readReservationBudget(ctx, tx, i.Tenant, &value); err != nil {
 			return Reservation{}, err
+		}
+		if i.Can("operator") && value.RequestID != "" {
+			value.Queue, err = reservationQueue(ctx, tx, i.Tenant, value, time.Now().UTC())
+			if err != nil {
+				return Reservation{}, err
+			}
 		}
 		value.Usage, err = reservationUsage(ctx, tx, i.Tenant, id)
 		return value, err

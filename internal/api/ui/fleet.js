@@ -391,7 +391,7 @@ const queueReason = reason => queueReasons[reason] || reason || '暂无原因';
 
 const reservationGroups = [
   ['pool', '主池等待', '主池须有符合策略的就绪实例和空闲槽位，再按优先级与到达顺序接单。主池期限后，只会尝试获准的替代资源池。', ['primary-queue']],
-  ['budget', '预算或队列上限', '重新获准需同时满足排队上限、剩余 Token 预算和单次请求的费用上限。', ['token-or-queue-budget', 'request-fee-budget']],
+  ['budget', '预算或队列上限', '重新获准需同时满足排队上限、剩余输入预算和剩余输出预算，以及单次请求的费用上限。', ['token-or-queue-budget', 'request-fee-budget']],
   ['input', '等待应用输入', '已预留额度。应用须在最终期限前提交与预留相符的请求。', ['awaiting-input']],
   ['expired', '未获准的请求', '再次提交须创建新预留，按新请求期限和当时的资源状态重新准入。',
     ['primary-queue-timeout', 'admission-timeout', 'deadline-before-input', 'no-ready-instance']],
@@ -724,6 +724,14 @@ async function showReservation(id, target) {
     const sampledUntil = record.released_at || new Date().toISOString();
     const elapsed = Date.parse(sampledUntil) - Date.parse(record.created_at);
     const usage = record.usage;
+    const queue = record.queue;
+    const fair = queue?.fair_admission;
+    const recheck = queue?.estimated_recheck_at;
+    const waitReasons = {'instance-or-priority': '等待实例和优先级判断，暂无可用时间估计',
+      'deadline-reached': '已到最终期限', 'deadline-before-fair-window': '请求将先于下一公平窗口到期'};
+    const waitEstimate = recheck
+      ? `约 ${Math.max(0, Date.parse(recheck) - Date.parse(queue.observed_at)).toLocaleString('zh-CN')} ms 后重新评估公平额度，仍须满足实例及优先级条件`
+      : waitReasons[queue?.estimate_reason];
     const usageFacts = usage ? [
       ['实耗输入 / 输出 Token', `${usage.prompt_tokens ?? '—'} / ${usage.generated_tokens ?? '—'}`],
       ['结算费用', usage.charge_micros == null ? '暂无结算金额' : `${usage.charge_micros} 微单位`],
@@ -736,6 +744,10 @@ async function showReservation(id, target) {
       ['实际资源池 / 修订', record.actual_pool ? `${record.actual_pool} / ${record.actual_pool_revision}` : '尚未分配'],
       ['服务等级 / 修订', `${record.service_class} / ${record.service_class_rev}`], ['状态', record.state],
       ['准入限制', queueReason(record.queue_reason)], ['预留输入 / 输出 Token', `${record.input_tokens} / ${record.max_output_tokens}`],
+      ['请求已等', queue && `${queue.waited_ms.toLocaleString('zh-CN')} ms`],
+      ['预计等待', waitEstimate],
+      ['租户公平份额', fair ? `${fair.group} · 权重 ${fair.tenant_weight} / ${fair.group_weight} · 每窗口保护 ${fair.protected_slots} / ${fair.window_dispatch_limit} 个接单名额` : undefined],
+      ['本窗口已获准', fair && `${fair.tenant_admitted} · 窗口 ${fair.window_sequence}`],
       ['服务等级队列上限', admission && `${admission.max_queue_ms} ms`],
       ['服务等级输入 / 输出预算', admission && `${admission.input_budget} / ${admission.output_budget} Token`],
       ['预留时每请求费用上限', record.max_fee_micros == null ? undefined : `${record.max_fee_micros} 微单位`],
