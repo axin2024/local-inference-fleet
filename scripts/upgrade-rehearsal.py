@@ -275,7 +275,8 @@ def run(args):
             canary_path = "/api/node/instances/" + canary_instance["id"]
             api(restored_origin, canary_path, node, phase | {"from": "fetching", "to": "loading", "fetched_bytes": len(canary_weight)})
             api(restored_origin, canary_path, node, phase | {"from": "loading", "to": "ready", "probe_ms": 11, "engine_ref": "fixture-engine"})
-            browser_result = subprocess.run(["node", browser_script], capture_output=True, text=True, timeout=110,
+            browser_result = subprocess.run(["node", browser_script], capture_output=True, text=True,
+                                            timeout=180 if os.getenv("V3_QA_DIR") else 110,
                 env=os.environ | {"FLEET_BROWSER_ORIGIN": restored_origin, "FLEET_BROWSER_ADMIN": admin, "FLEET_BROWSER_APP": app,
                     "FLEET_BROWSER_POOL": pool["pool"], "FLEET_BROWSER_FROM": start.isoformat(),
                     "FLEET_BROWSER_UNTIL": (start + timedelta(minutes=1)).isoformat(), "FLEET_BROWSER_RESERVATION": reservation_path.rsplit("/", 1)[1],

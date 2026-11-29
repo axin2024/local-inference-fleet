@@ -289,6 +289,19 @@ async function run() {
     assert.equal(await page.locator('#route-packs').textContent(), '');
     assert.equal(await page.locator('#route-target-packs').textContent(), '');
     assert.deepEqual(pageErrors, []);
+    if (env.V3_QA_DIR && env.FLEET_TEST_BROWSER_EVIDENCE) {
+      const {checkWorkbench} = require(join(env.V3_QA_DIR, 'workbench-qa.cjs'));
+      await checkWorkbench(chromium, browser, {
+        project: 'local-inference-fleet', output: join(env.FLEET_TEST_BROWSER_EVIDENCE, 'workbench'),
+        target: new URL(env.FLEET_BROWSER_ORIGIN).href, executablePath: env.FLEET_TEST_CHROME,
+        content: '#capacity-pools tbody', control: '#capacity-filter-pool',
+        prepare: async current => {
+          await connect(current, env.FLEET_BROWSER_ADMIN, 'admin');
+          await current.getByRole('button', {name: '容量', exact: true}).click();
+        },
+        milestones: ['navigation', 'operator credential entry', 'capacity tab selected', 'pool data visible'],
+      });
+    }
     process.stdout.write(JSON.stringify({checks: ['pool-listed', 'planner-compares-same-window', 'plan-download',
       'reservation-detail', 'compared-saved-profiles', 'sampling-outage-not-zero-filled', 'route-to-probed-instance',
       'historic-request-present', 'application-role-clears-operations'], chromium: browser.version(), trace_sha256: plan.trace_sha256,
