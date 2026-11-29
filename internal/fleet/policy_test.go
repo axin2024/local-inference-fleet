@@ -166,6 +166,51 @@ func TestCapacityPoliciesMySQL(t *testing.T) {
 		value.Usage.Charge == nil || *value.Usage.Charge != 61 || value.Usage.Source != "engine-stream" {
 		t.Fatalf("partial settlement lost actual counters or rates: %+v %+v", done, value.Usage)
 	}
+	retry := input
+	retry.RetryOf = initial.ID
+	retried, retriedJob := start(app, "retry-partial", retry)
+	reused, err := s.Reserve(ctx, app, "retry-partial", retry)
+	must(t, err)
+	if retried.RetryOf != initial.ID || reused.ID != retried.ID || !reused.Replayed {
+		t.Fatalf("retry lost its parent, or replay created a new reservation: %+v %+v", retried, reused)
+	}
+	different := retry
+	different.RetryOf = queued.ID
+	_, err = s.Reserve(ctx, app, "retry-partial", different)
+	wantErr(t, err, ErrConflict)
+	_, err = s.Bind(ctx, app, retriedJob.ID)
+	must(t, err)
+	_, err = s.Finish(ctx, app.Tenant, retriedJob.ID, Completion{State: "completed", Generated: &token, Prompt: &prompt})
+	must(t, err)
+	retry.RetryOf = retried.ID
+	_, err = s.Reserve(ctx, app, "retry-success", retry)
+	wantErr(t, err, ErrConflict)
+	ledgerFilter := UsageLedgerFilter{RequestFilter: RequestFilter{From: now.Add(-time.Minute), Until: now.Add(time.Minute)}, Pool: pool.Name}
+	ledger, err := s.UsageLedger(ctx, admin, ledgerFilter)
+	must(t, err)
+	_, err = s.UsageLedger(ctx, app, ledgerFilter)
+	wantErr(t, err, ErrDenied)
+	entries := make(map[string]UsageLedgerEntry)
+	for _, entry := range ledger.Entries {
+		entries[entry.ReservationID] = entry
+	}
+	cancelled, partial, settled := entries[queued.ID], entries[initial.ID], entries[retried.ID]
+	if len(entries) != 3 || cancelled.RequestID != work.ID || cancelled.RequestState != "cancelled" ||
+		cancelled.UsageID != "" || cancelled.SettledTokens != nil ||
+		partial.UsageID != initial.ID || partial.ActualPool != pool.Name || partial.ActualRevision == nil || *partial.ActualRevision != pool.Revision ||
+		partial.RequestState != "partial" || partial.Usage == nil || partial.Usage.Source != "engine-stream" ||
+		settled.RetryOf != initial.ID || settled.RequestID != retriedJob.ID || settled.UsageID != retried.ID ||
+		settled.SettledTokens == nil || *settled.SettledTokens != prompt+token || settled.Usage == nil || settled.Usage.Charge == nil || *settled.Usage.Charge != 61 {
+		t.Fatalf("usage ledger mixed cancelled, partial or retry records: %+v", ledger)
+	}
+	ledgerFilter.Object = retriedJob.ID
+	ledger, err = s.UsageLedger(ctx, admin, ledgerFilter)
+	must(t, err)
+	if len(ledger.Entries) != 1 || ledger.Entries[0].UsageID != retried.ID {
+		t.Fatalf("exact request filter was not applied: %+v", ledger)
+	}
+	t.Logf("Usage ledger: queued cancellation without charge; partial %s → retry %s, %d tokens, %d micros",
+		partial.UsageID, settled.UsageID, *settled.SettledTokens, *settled.Usage.Charge)
 	feeLimit := uint64(200)
 	budget := class
 	budget.Name, budget.Revision, budget.DeadlineMS, budget.MaxFeeMicros = "budget", 0, 25000, &feeLimit

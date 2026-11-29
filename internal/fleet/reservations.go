@@ -20,6 +20,7 @@ type ReservationInput struct {
 	MaxOutput   int       `json:"max_output_tokens"`
 	Deadline    time.Time `json:"deadline"`
 	Fallbacks   []string  `json:"allowed_fallbacks"`
+	RetryOf     string    `json:"retry_of,omitempty"`
 }
 
 type Reservation struct {
@@ -39,6 +40,7 @@ type Reservation struct {
 	ActualRevision *uint64           `json:"actual_pool_revision,omitempty"`
 	Evaluation     string            `json:"evaluation_id,omitempty"`
 	RequestID      string            `json:"request_id,omitempty"`
+	RetryOf        string            `json:"retry_of,omitempty"`
 	SwitchAfter    time.Time         `json:"primary_queue_deadline"`
 	Expires        time.Time         `json:"expires_at"`
 	Created        time.Time         `json:"created_at"`
@@ -70,14 +72,14 @@ type UsageSlice struct {
 
 const reservationColumns = `id,actor,input_digest,service_class,class_revision,pool,pool_revision,model,task,input_tokens,
 	output_tokens,state,queue_reason,alternatives,COALESCE(actual_pool,''),actual_revision,COALESCE(evaluation,''),
-	COALESCE(request_id,''),switch_after,expires_at,created_at,released_at`
+	COALESCE(request_id,''),COALESCE(retry_of,''),switch_after,expires_at,created_at,released_at`
 
 func scanReservation(row scanner) (Reservation, error) {
 	var r Reservation
 	var options []byte
 	err := row.Scan(&r.ID, &r.Actor, &r.digest, &r.Class, &r.ClassRevision, &r.Pool, &r.PoolRevision, &r.Model, &r.Task,
 		&r.InputTokens, &r.OutputTokens, &r.State, &r.Reason, &options, &r.ActualPool, &r.ActualRevision,
-		&r.Evaluation, &r.RequestID, &r.SwitchAfter, &r.Expires, &r.Created, &r.Released)
+		&r.Evaluation, &r.RequestID, &r.RetryOf, &r.SwitchAfter, &r.Expires, &r.Created, &r.Released)
 	if err != nil {
 		return r, missing(err)
 	}
@@ -163,7 +165,8 @@ func (s *Store) Reserve(ctx context.Context, i Identity, key string, input Reser
 	input.Deadline = input.Deadline.UTC().Truncate(time.Microsecond)
 	if !dedupeKey.MatchString(key) || !warehouse.ValidID(input.Class) || !warehouse.ValidID(input.Model) || !warehouse.ValidID(input.Task) ||
 		input.InputTokens < 1 || input.InputTokens > 262144 || input.MaxOutput < 1 || input.MaxOutput > 8192 ||
-		!unique(input.Fallbacks, 16, warehouse.ValidID) || slices.Contains(input.Fallbacks, input.Model) || input.Deadline.IsZero() {
+		!unique(input.Fallbacks, 16, warehouse.ValidID) || slices.Contains(input.Fallbacks, input.Model) || input.Deadline.IsZero() ||
+		(input.RetryOf != "" && !instanceID.MatchString(input.RetryOf)) {
 		return Reservation{}, ErrInvalid
 	}
 	if input.Fallbacks == nil {
@@ -202,6 +205,11 @@ func (s *Store) Reserve(ctx context.Context, i Identity, key string, input Reser
 		}
 		if !c.Enabled || (len(c.Applications) != 0 && !slices.Contains(c.Applications, i.Actor)) {
 			return Reservation{}, ErrMissing
+		}
+		if input.RetryOf != "" {
+			if err := validateReservationRetry(ctx, tx, i, input); err != nil {
+				return Reservation{}, err
+			}
 		}
 		expires := input.Deadline
 		if c.DeadlineMS != 0 {
@@ -256,10 +264,10 @@ func (s *Store) Reserve(ctx context.Context, i Identity, key string, input Reser
 			switchAfter = expires
 		}
 		_, err = tx.ExecContext(ctx, `INSERT INTO inference_reservations(tenant,id,actor,request_key,input_digest,service_class,
-			class_revision,pool,pool_revision,model,task,input_tokens,output_tokens,state,queue_reason,alternatives,switch_after,expires_at,released_at)
-			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,IF(?='rejected',UTC_TIMESTAMP(6),NULL))`, i.Tenant, id, i.Actor, key, digest,
+			class_revision,pool,pool_revision,model,task,input_tokens,output_tokens,state,queue_reason,alternatives,switch_after,expires_at,retry_of,released_at)
+			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULLIF(?,''),IF(?='rejected',UTC_TIMESTAMP(6),NULL))`, i.Tenant, id, i.Actor, key, digest,
 			c.Name, c.Revision, primary.Name, primary.Revision, input.Model, input.Task, input.InputTokens, input.MaxOutput,
-			state, reason, raw, switchAfter, expires, state)
+			state, reason, raw, switchAfter, expires, input.RetryOf, state)
 		if err != nil {
 			return Reservation{}, err
 		}
@@ -270,6 +278,32 @@ func (s *Store) Reserve(ctx context.Context, i Identity, key string, input Reser
 		}
 		return value, err
 	})
+}
+
+func validateReservationRetry(ctx context.Context, tx *sql.Tx, i Identity, input ReservationInput) error {
+	prior, err := lockReservation(ctx, tx, i.Tenant, input.RetryOf)
+	if err != nil {
+		return err
+	}
+	if prior.Actor != i.Actor {
+		return ErrMissing
+	}
+	if prior.Class != input.Class || prior.Model != input.Model || prior.Task != input.Task {
+		return fmt.Errorf("%w: retry must use the same service class, model and task", ErrInvalid)
+	}
+	switch prior.State {
+	case "cancelled", "expired", "rejected":
+		return nil
+	case "released":
+		r, err := getRequest(ctx, tx, i.Tenant, prior.RequestID)
+		if err != nil {
+			return err
+		}
+		if r.State == "failed" || r.State == "partial" || r.State == "cancelled" {
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: retry requires a terminal unsuccessful reservation", ErrConflict)
 }
 
 func allowedAlternatives(ctx context.Context, tx *sql.Tx, i Identity, c ServiceClass, primary CapacityPool,

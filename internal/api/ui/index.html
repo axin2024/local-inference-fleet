@@ -86,6 +86,7 @@
           <div class="row"><label>模型<input id="infer-model" required></label><label>固定版本<input id="infer-version"></label></div>
           <div class="row"><label>服务等级<input id="infer-class" maxlength="63" placeholder="留空使用模型路由"></label>
           <label>允许替代模型<input id="infer-fallbacks" placeholder="多个模型用逗号分隔"></label></div>
+          <label>重试的原预留 ID<input id="infer-retry-of" pattern="[a-f0-9]{32}" maxlength="32" placeholder="使用服务等级重试时填写"></label>
           <label>输入<textarea id="prompt" rows="6" required></textarea></label>
           <div class="row"><label>生成上限<input id="max-tokens" type="number" min="1" max="8192" value="128" required></label>
           <label>超时毫秒<input id="infer-timeout" type="number" min="2000" max="180000" step="1" value="30000" required></label>
@@ -127,7 +128,11 @@
           <p id="service-policy-current" class="muted"></p>
         </form>
       </article>
-      <article><h2>性能画像</h2><div id="capacity-profiles" class="scroll"></div><div id="capacity-compare" class="scroll" hidden></div></article>
+      <article><h2>性能画像</h2>
+        <div class="row" id="profile-filters"><label>基准引擎<select id="profile-engine"></select></label><label>基准设备<select id="profile-device"></select></label></div>
+        <section id="profile-chart" class="profile-chart" aria-label="节点和词元长度的性能实测" hidden></section>
+        <div id="capacity-profiles" class="scroll"></div><div id="capacity-compare" class="scroll" hidden></div>
+      </article>
       <article><h2>排队与用量</h2><div id="capacity-reservations"></div>
         <form id="capacity-reservation-search" class="row"><label>预留 ID<input id="capacity-reservation-id" required pattern="[a-f0-9]{32}"></label><button class="secondary">查询详情</button></form>
         <section id="capacity-reservation" class="fact-panel" hidden tabindex="-1" aria-label="预留与实际计量"></section>
@@ -199,6 +204,17 @@
       <article><div class="heading"><h2 id="usage-heading">模型用量</h2><button id="load-usage" type="button" class="secondary">按当前时间范围统计</button></div>
         <p id="usage-range" class="muted" role="status"></p>
         <div class="scroll" id="usage" role="region" aria-labelledby="usage-heading" aria-describedby="usage-range" tabindex="0"></div>
+      </article>
+      <article><h2 id="usage-ledger-heading">请求结算底稿</h2>
+        <form class="row" id="usage-ledger-filter">
+          <label>请求或预留 ID<input id="usage-ledger-object" pattern="[a-f0-9]{32}" maxlength="32"></label>
+          <label>计划或实际资源池<input id="usage-ledger-pool" maxlength="63"></label>
+          <button class="secondary">查询结算底稿</button>
+        </form>
+        <p id="usage-ledger-range" class="muted" role="status"></p>
+        <div class="scroll" id="usage-ledger" role="region" aria-labelledby="usage-ledger-heading" tabindex="0"></div>
+        <button id="usage-ledger-older" type="button" class="secondary" hidden>较早的结算记录</button>
+        <section id="usage-ledger-detail" class="stack" aria-label="请求结算详情" role="region" tabindex="-1" hidden></section>
       </article>
       <div class="split"><article><h2>节点采样</h2><div class="scroll" id="hardware"></div></article>
       <article><h2>已记录的基准</h2><div id="benchmarks" class="stack"></div></article></div>

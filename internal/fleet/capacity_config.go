@@ -14,20 +14,27 @@ import (
 )
 
 type CapacityProfile struct {
-	ID           string     `json:"profile_id"`
-	Pack         string     `json:"pack"`
-	Engine       string     `json:"engine"`
-	Device       string     `json:"device"`
-	Quantization string     `json:"quantization"`
-	Source       string     `json:"source"`
-	Slots        int        `json:"slots"`
-	Samples      int        `json:"samples"`
-	ColdMS       *int       `json:"cold_ms"`
-	WarmMS       *int       `json:"warm_ms"`
-	PrefillTPS   *float64   `json:"prefill_tokens_per_second"`
-	DecodeTPS    *float64   `json:"decode_tokens_per_second"`
-	Fixture      string     `json:"fixture_digest,omitempty"`
-	MeasuredAt   *time.Time `json:"measured_at"`
+	ID           string           `json:"profile_id"`
+	Pack         string           `json:"pack"`
+	Engine       string           `json:"engine"`
+	Device       string           `json:"device"`
+	Quantization string           `json:"quantization"`
+	Source       string           `json:"source"`
+	Slots        int              `json:"slots"`
+	Samples      int              `json:"samples"`
+	ColdMS       *int             `json:"cold_ms"`
+	WarmMS       *int             `json:"warm_ms"`
+	PrefillTPS   *float64         `json:"prefill_tokens_per_second"`
+	DecodeTPS    *float64         `json:"decode_tokens_per_second"`
+	Fixture      string           `json:"fixture_digest,omitempty"`
+	MeasuredAt   *time.Time       `json:"measured_at"`
+	Workload     *ProfileWorkload `json:"workload,omitempty"`
+}
+
+type ProfileWorkload struct {
+	NodeType     string `json:"node_type"`
+	PromptTokens int    `json:"prompt_tokens"`
+	OutputTokens int    `json:"generated_tokens"`
 }
 
 type Tariff struct {
@@ -148,7 +155,7 @@ func (s *Store) RecordProfile(ctx context.Context, i Identity, p CapacityProfile
 	}
 	if p.Source == "estimated" {
 		if p.Slots != 1 || p.Samples != 0 || p.Fixture != "" || p.MeasuredAt != nil || p.ColdMS != nil ||
-			p.WarmMS != nil || p.PrefillTPS != nil || p.DecodeTPS != nil {
+			p.WarmMS != nil || p.PrefillTPS != nil || p.DecodeTPS != nil || p.Workload != nil {
 			return CapacityProfile{}, fmt.Errorf("%w: estimated profile allows one slot and no measured fields", ErrInvalid)
 		}
 	} else if p.Source != "measured" || p.Samples < 3 || !warehouse.ValidDigest(p.Fixture) ||
@@ -164,6 +171,10 @@ func (s *Store) RecordProfile(ctx context.Context, i Identity, p CapacityProfile
 		}
 		if p.Slots > pack.Manifest.Resources.Slots {
 			return CapacityProfile{}, fmt.Errorf("%w: profile exceeds pack slot budget", ErrInvalid)
+		}
+		if w := p.Workload; w != nil && (!warehouse.ValidID(w.NodeType) || w.PromptTokens < 1 ||
+			w.PromptTokens > pack.Manifest.MaxContext || w.OutputTokens < 1 || w.OutputTokens > pack.Manifest.MaxContext-w.PromptTokens) {
+			return CapacityProfile{}, fmt.Errorf("%w: workload needs a node type and measured token counts within the pack context", ErrInvalid)
 		}
 		p.ID, p.Quantization = randomHex(16), pack.Manifest.Quantization
 		report, err := document(p)

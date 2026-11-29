@@ -20,6 +20,8 @@ let timelineObject = '';
 let timelineBefore;
 let requestPage = new URLSearchParams();
 let requestBefore;
+let usageLedgerQuery;
+let usageLedgerBefore;
 let pendingBatch;
 let pendingRoute;
 let displayedRoute;
@@ -464,7 +466,15 @@ function renderCapacity() {
     c.max_queue_ms + ' / ' + c.target_ttft_ms, c.max_request_ms ?? '随请求', c.max_fee_micros ?? '未设',
     c.input_budget + ' / ' + c.output_budget, list(c.applications).join(', ') || '全部', list(c.fallbacks).join(', ') || '无',
   ]));
-  const profiles = record.profiles.filter(p => !(pool || service || model || node) || pools.some(entry => entry.pack === p.pack && entry.engine === p.engine));
+  const nearbyProfiles = record.profiles.filter(p => !(pool || service || model || node) || pools.some(entry => entry.pack === p.pack && entry.engine === p.engine));
+  const engines = [...new Set(nearbyProfiles.map(p => p.engine))];
+  options('profile-engine', engines.map(engine => [engine, engine]), '全部引擎');
+  const engine = value('profile-engine');
+  const devices = [...new Set(nearbyProfiles.filter(p => !engine || p.engine === engine).map(p => p.device))];
+  options('profile-device', devices.map(device => [device, device]), '全部设备');
+  const device = value('profile-device');
+  const profiles = nearbyProfiles.filter(p => (!engine || p.engine === engine) && (!device || p.device === device));
+  renderProfileChart(profiles);
   table('capacity-profiles', ['画像', '量化 / 引擎', '设备', '来源', '槽位 / 样本', '冷启动 / 热启动 ms', '预填充 / 解码 Token/s', '样本时间', '比较'], profiles.map((p) => [
     p.profile_id, p.quantization + ' / ' + p.engine, p.device, p.source === 'measured' ? '实测' : '估算', p.slots + ' / ' + p.samples,
     (p.cold_ms ?? '—') + ' / ' + (p.warm_ms ?? '—'), (p.prefill_tokens_per_second ?? '—') + ' / ' + (p.decode_tokens_per_second ?? '—'), date(p.measured_at),
@@ -491,6 +501,53 @@ function renderCapacity() {
     e.revoked_at ? '已撤销' : '已生效', evaluationAction(e),
   ]));
   if (selectedEvaluation) showEvaluation(record.evaluations.find(item => item.evaluation_id === selectedEvaluation));
+}
+
+function renderProfileChart(profiles) {
+  const chart = byId('profile-chart');
+  const measured = profiles.filter(p => p.source === 'measured' && p.workload);
+  chart.hidden = measured.length === 0;
+  chart.replaceChildren();
+  if (chart.hidden) return;
+  const groups = new Map();
+  const max = Math.max(...measured.flatMap(p => [p.cold_ms, p.warm_ms]));
+  for (const profile of measured) {
+    const w = profile.workload;
+    const key = `${w.node_type} · ${w.prompt_tokens} 输入 / ${w.generated_tokens} 生成 Token`;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(profile);
+  }
+  for (const [key, values] of groups) {
+    const group = document.createElement('section');
+    const title = document.createElement('h3');
+    title.textContent = key;
+    group.append(title);
+    for (const profile of values) {
+      const name = document.createElement('p');
+      name.textContent = `${profile.device} · ${profile.quantization} · ${profile.profile_id}`;
+      const axis = document.createElement('div');
+      axis.className = 'profile-axis';
+      for (const mark of ['0', `${max} ms`]) {
+        const tick = document.createElement('span');
+        tick.textContent = mark;
+        axis.append(tick);
+      }
+      group.append(name, axis);
+      for (const [label, amount] of [['节点预热', profile.cold_ms], ['热态首字', profile.warm_ms]]) {
+        const row = document.createElement('label');
+        const caption = document.createElement('span');
+        caption.textContent = label;
+        const bar = document.createElement('meter');
+        bar.max = max;
+        bar.value = amount;
+        const number = document.createElement('strong');
+        number.textContent = `${amount} ms`;
+        row.append(caption, bar, number);
+        group.append(row);
+      }
+    }
+    chart.append(group);
+  }
 }
 
 const scalingLabels = {expand: '扩容', drain: '缩容排空', backoff: '退避'};
@@ -783,6 +840,68 @@ function reportFilter(withState) {
   return params;
 }
 
+function usageRange() {
+  const params = reportFilter(false);
+  const until = params.get('until') ?? new Date().toISOString();
+  const from = params.get('from') ?? new Date(Date.parse(until) - 86400000).toISOString();
+  params.set('from', from);
+  params.set('until', until);
+  return params;
+}
+
+const usageSources = {'engine': '引擎报送', 'engine-stream': '引擎流式报送', 'unreported': '引擎未报送'};
+
+function ledgerCharge(entry) {
+  if (entry.usage?.charge_micros != null) return `${entry.usage.charge_micros} 微单位`;
+  if (entry.usage?.settled_at) return '计量缺失';
+  if (entry.usage) return '待结算';
+  if (['cancelled', 'expired', 'rejected'].includes(entry.reservation_state)) return '未执行 · 无费用';
+  return '尚未执行';
+}
+
+function showUsageEntry(entry) {
+  const panel = byId('usage-ledger-detail');
+  const usage = entry.usage;
+  const title = document.createElement('h3');
+  title.textContent = '请求结算详情';
+  panel.replaceChildren(title, facts([
+    ['预留 ID', entry.reservation_id], ['请求 ID', entry.request_id], ['重试自预留', entry.retry_of],
+    ['预留状态', entry.reservation_state], ['请求状态', entry.request_state], ['原因', entry.error_kind || entry.queue_reason],
+    ['计划资源池 / 修订', `${entry.pool} / ${entry.pool_revision}`],
+    ['实际资源池 / 修订', entry.actual_pool ? `${entry.actual_pool} / ${entry.actual_pool_revision}` : '—'],
+    ['计量 ID', entry.usage_id], ['输入 Token', usage?.prompt_tokens], ['生成 Token', usage?.generated_tokens],
+    ['结算 Token', entry.settled_tokens], ['结算费用', ledgerCharge(entry)], ['计量来源', usageSources[usage?.usage_source] ?? usage?.usage_source],
+    ['费率修订', usage?.tariff.revision], ['结算时间', date(usage?.settled_at)],
+  ]));
+  panel.hidden = false;
+  panel.focus();
+}
+
+async function renderUsageLedger(params) {
+  usageLedgerQuery = params;
+  usageLedgerBefore = undefined;
+  byId('usage-ledger-older').hidden = true;
+  byId('usage-ledger-detail').hidden = true;
+  byId('usage-ledger-detail').replaceChildren();
+  byId('usage-ledger').replaceChildren();
+  set('usage-ledger-range', '正在读取');
+  let record;
+  try {
+    record = await json('/api/capacity/usage?' + params.toString());
+  } catch (error) {
+    if (usageLedgerQuery === params) set('usage-ledger-range', '读取失败');
+    throw error;
+  }
+  if (usageLedgerQuery !== params) return;
+  usageLedgerBefore = record.next_before;
+  byId('usage-ledger-older').hidden = !usageLedgerBefore;
+  set('usage-ledger-range', `租户 ${identity.tenant} · 预留创建时间 ${params.get('from')} 至 ${params.get('until')}（含起始时刻，不含截止时刻）`);
+  table('usage-ledger', ['预留 / 详情', '请求', '模型', '计划池 / 实际池', '请求状态', '重试自预留', '结算 Token', '费用'],
+    record.entries.map(entry => [fleetButton(entry.reservation_id, () => showUsageEntry(entry)), entry.request_id, entry.model,
+      entry.pool + ' / ' + (entry.actual_pool || '—'), entry.request_state || entry.reservation_state, entry.retry_of,
+      entry.settled_tokens, ledgerCharge(entry)]));
+}
+
 async function renderRequests(params) {
   const record = await json('/api/requests?' + params.toString());
   requestPage = new URLSearchParams(params);
@@ -855,6 +974,8 @@ function resetSession() {
   timelineBefore = undefined;
   requestPage = new URLSearchParams();
   requestBefore = undefined;
+  usageLedgerQuery = undefined;
+  usageLedgerBefore = undefined;
   inference = undefined;
   capacityView = undefined;
   capacityFair = [];
@@ -862,12 +983,14 @@ function resetSession() {
   lastPlan = undefined;
   legacyPreview = undefined;
   byId('cancel').disabled = true;
-  for (const id of ['nodes', 'instances', 'packs', 'requests', 'hardware', 'benchmarks', 'timeline-events', 'batch-results', 'result', 'result-meta', 'usage', 'usage-range']) {
+  for (const id of ['nodes', 'instances', 'packs', 'requests', 'hardware', 'benchmarks', 'timeline-events', 'batch-results', 'result', 'result-meta', 'usage', 'usage-range',
+    'usage-ledger', 'usage-ledger-range', 'usage-ledger-detail', 'profile-chart', 'profile-engine', 'profile-device']) {
     byId(id).replaceChildren();
   }
   set('result-status', '');
   set('result-usage', '');
-  for (const id of ['route-output', 'request-receipt', 'timeline-older', 'batch-retry', 'requests-older', 'instance-detail', 'sampling-chart', 'capacity-compare']) {
+  for (const id of ['route-output', 'request-receipt', 'timeline-older', 'batch-retry', 'requests-older', 'instance-detail', 'sampling-chart', 'capacity-compare',
+    'usage-ledger-older', 'usage-ledger-detail', 'profile-chart']) {
     byId(id).hidden = true;
   }
   hideRollbackTarget();
@@ -948,6 +1071,7 @@ eventAction('scaling-policy', 'submit', async () => {
   notice(`${saved.pool} 的副本范围 ${saved.min_replicas}–${saved.max_replicas} 已保存 · 修订 ${saved.revision}`);
 });
 byId('capacity-filters').addEventListener('change', renderCapacity);
+byId('profile-filters').addEventListener('change', renderCapacity);
 byId('capacity-filters').addEventListener('reset', () => queueMicrotask(renderCapacity));
 eventAction('capacity-filters', 'submit', renderCapacity);
 for (const id of ['sampling-pool', 'sampling-metric']) byId(id).addEventListener('change', renderSampling);
@@ -1005,17 +1129,27 @@ eventAction('requests-older', 'click', () => {
   return renderRequests(params);
 });
 eventAction('load-usage', 'click', async () => {
-  const params = reportFilter(false);
-  const until = params.get('until') ?? new Date().toISOString();
-  const from = params.get('from') ?? new Date(Date.parse(until) - 86400000).toISOString();
-  params.set('from', from);
-  params.set('until', until);
+  const params = usageRange();
   const rows = await json('/api/usage?' + params.toString());
   const utc = (stamp) => stamp.replace('T', ' ').replace('Z', '');
-  set('usage-range', `租户 ${identity.tenant} · UTC 入队时间 ${utc(from)} 至 ${utc(until)}（含起始时刻，不含截止时刻）`);
+  set('usage-range', `租户 ${identity.tenant} · UTC 入队时间 ${utc(params.get('from'))} 至 ${utc(params.get('until'))}（含起始时刻，不含截止时刻）`);
   table('usage', ['租户', '请求模型', '模型包 / 版本', '状态', '请求数', '输入 Token', '生成 Token', '有输入计量的请求', '有输出计量的请求'],
     rows.map((item) => [item.tenant, item.model, item.pack_model + ' / ' + item.model_version, item.state, item.requests,
       item.prompt_tokens, item.generated_tokens, item.attempts_with_prompt_tokens, item.attempts_with_generated_tokens]));
+});
+eventAction('usage-ledger-filter', 'submit', () => {
+  const params = usageRange();
+  const pool = value('usage-ledger-pool');
+  const object = value('usage-ledger-object');
+  if (pool) params.set('pool', pool);
+  if (object) params.set('object', object);
+  return renderUsageLedger(params);
+});
+eventAction('usage-ledger-older', 'click', () => {
+  if (!usageLedgerBefore) return;
+  const params = new URLSearchParams(usageLedgerQuery);
+  params.set('before', usageLedgerBefore);
+  return renderUsageLedger(params);
 });
 eventAction('export-metrics', 'click', async () => {
   const response = await request('/api/metrics/export');
@@ -1329,10 +1463,12 @@ eventAction('prompt-form', 'submit', async () => {
     const maxTokens = Number(value('max-tokens'));
     const timeout = value('infer-timeout');
     const serviceClass = value('infer-class');
+    const retryOf = value('infer-retry-of');
     const version = value('infer-version');
     inferenceDetails(model, version, stream);
     const fallbacks = value('infer-fallbacks').split(',').map((item) => item.trim()).filter(Boolean);
     const headers = { 'X-Fleet-Timeout-Ms': timeout };
+    if (retryOf && !serviceClass) throw new Error('重试原预留需要填写服务等级');
     if (serviceClass) {
       if (version) throw new Error('服务等级已指定资源池，请清除固定版本');
       const response = await request('/inference/reservations', { method: 'POST', signal: current.signal,
@@ -1340,6 +1476,7 @@ eventAction('prompt-form', 'submit', async () => {
           service_class: serviceClass, model, allowed_fallbacks: fallbacks,
           input_tokens: new TextEncoder().encode(prompt).length + 48, max_output_tokens: maxTokens,
           deadline: new Date(Date.now() + Number(timeout) - 50).toISOString(),
+          retry_of: retryOf || undefined,
         }) });
       reservation = (await response.json()).reservation_id;
       current.signal.throwIfAborted();

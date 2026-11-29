@@ -36,6 +36,18 @@ func (s *Server) capacityRoutes(mux *http.ServeMux) {
 		respond(w, value, err)
 	}))
 	mux.HandleFunc("GET /api/capacity/fair-windows", s.auth(read(s.store.FairWindows)))
+	mux.HandleFunc("GET /api/capacity/usage", s.auth(func(w http.ResponseWriter, r *http.Request, i fleet.Identity) {
+		filter, err := requestFilter(r)
+		if err != nil {
+			problem(w, fleet.ErrInvalid)
+			return
+		}
+		query := r.URL.Query()
+		value, err := s.store.UsageLedger(r.Context(), i, fleet.UsageLedgerFilter{
+			RequestFilter: filter, Pool: query.Get("pool"), Object: query.Get("object"),
+		})
+		respond(w, value, err)
+	}))
 	mux.HandleFunc("GET /api/capacity/windows", s.auth(func(w http.ResponseWriter, r *http.Request, i fleet.Identity) {
 		query := r.URL.Query()
 		from, startErr := time.Parse(time.RFC3339Nano, query.Get("from"))

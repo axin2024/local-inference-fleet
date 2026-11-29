@@ -13,7 +13,8 @@ param(
     [string]$Device = 'Local CPU',
     [ValidateSet('fixed','elastic')][string]$Policy,
     [int]$OutageAt = 0,
-    [switch]$Quality
+    [switch]$Quality,
+    [switch]$VerifyWorkbench
 )
 
 $ErrorActionPreference = 'Stop'
@@ -94,6 +95,7 @@ GRANT ALL ON fleet_restore.* TO 'fleet_test'@'127.0.0.1';
                 if ($Policy) { $options += @('--policy', $Policy) }
                 if ($OutageAt) { $options += @('--outage-at', $OutageAt) }
                 if ($Quality) { $options += '--quality' }
+                if ($VerifyWorkbench) { $options += '--verify-workbench' }
             }
             python (Join-Path $PSScriptRoot $runner) --fixture $fixture --engine $Engine --engine-version $EngineVersion `
                 --model $Model --candidate $Candidate --evidence $Evidence --duration $Duration @options

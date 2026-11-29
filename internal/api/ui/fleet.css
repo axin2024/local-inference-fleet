@@ -50,6 +50,7 @@ pre{font-size:13px;line-height:1.6;white-space:pre-wrap;overflow-wrap:anywhere;b
 .facts{display:grid;grid-template-columns:minmax(6rem,auto) minmax(0,1fr);gap:5px 12px;margin:0}
 .facts dt{color:var(--muted)}
 .facts dd{margin:0}
+#usage-ledger-detail{margin-top:12px;overflow-wrap:anywhere}
 #result-meta dd{overflow-wrap:anywhere}
 .node-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,245px),1fr));gap:10px;margin-top:12px}
 .node-grid section{min-width:0;overflow-wrap:anywhere;border:1px solid var(--line);background:#f8f9fc;border-radius:8px;padding:12px}
@@ -65,5 +66,13 @@ pre{font-size:13px;line-height:1.6;white-space:pre-wrap;overflow-wrap:anywhere;b
 #route-summary:empty{display:none}
 #capacity-filters{margin-block:9px}
 #capacity-compare{margin-top:12px}
+.profile-chart{margin:12px 0;display:grid;gap:8px}
+.profile-chart[hidden]{display:none}
+.profile-chart section{border:1px solid var(--line);border-radius:8px;padding:10px;min-width:0}
+.profile-chart h3,.profile-chart p{margin:0 0 6px;overflow-wrap:anywhere}
+.profile-chart .profile-axis{display:flex;justify-content:space-between;font-size:.82rem}
+.profile-chart label{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:8px;align-items:center;margin:4px 0}
+.profile-chart label span{grid-column:span 2;font-size:.82rem}
+.profile-chart meter{width:100%;height:1rem}
 @media(max-width:900px){body{grid-template-columns:155px minmax(0,1fr)}aside{padding:18px 12px}main{padding:19px}.split{grid-template-columns:minmax(0,1fr)}}
 @media(max-width:600px){body{display:block}aside{position:static;height:auto;padding:14px;gap:9px}.scope{margin-top:0}nav{display:flex;flex-wrap:wrap}nav button{width:auto}main{padding:13px}.summary{grid-template-columns:repeat(2,minmax(0,1fr))}.summary>div{padding:12px}h1{font-size:22px}}

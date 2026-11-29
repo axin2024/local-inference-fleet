@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import platform
 import shutil
+from statistics import median
 import subprocess
 import threading
 import time
@@ -180,10 +181,13 @@ class Rehearsal:
         result = {"case": case["id"], "tenant": tenant, "class": cls, "ttft_ms": None,
                   "decode_tokens_per_second": None, "generated": None, "prompt": None, "charge_micros": None}
         deadline = datetime.now(timezone.utc) + timedelta(seconds=25)
-        status, reserved = self.api(tenant, "/inference/reservations", {"service_class": cls, "model": case.get("model", MODEL),
-                                    "max_output_tokens": CLASSES[cls]["tokens"], "input_tokens": 1024,
-                                    "deadline": deadline.isoformat(), "allowed_fallbacks": case.get("fallbacks", []),
-                                    "task": case.get("task", "")}, app=True,
+        reservation = {"service_class": cls, "model": case.get("model", MODEL),
+                       "max_output_tokens": case.get("max_tokens", CLASSES[cls]["tokens"]), "input_tokens": 1024,
+                       "deadline": deadline.isoformat(), "allowed_fallbacks": case.get("fallbacks", []),
+                       "task": case.get("task", "")}
+        if case.get("retry_of"):
+            reservation["retry_of"] = case["retry_of"]
+        status, reserved = self.api(tenant, "/inference/reservations", reservation, app=True,
                                     headers={"Idempotency-Key": key}, expected=None, replay=True)
         result["http"] = status
         if status not in (200, 202):
@@ -222,7 +226,7 @@ class Rehearsal:
     def chat(self, case, result, rid, start):
         path = "/v1/chat/completions"
         body = {"model": case.get("model", MODEL), "messages": [{"role": "user", "content": case["prompt"]}], "temperature": 0,
-                "max_tokens": CLASSES[case["class"]]["tokens"], "stream": True}
+                "max_tokens": case.get("max_tokens", CLASSES[case["class"]]["tokens"]), "stream": True}
         headers = {"X-Fleet-Reservation": rid}
         try:
             with fetch(self.origin, path, self.app[case["tenant"]], body, headers) as response:
@@ -260,22 +264,36 @@ class Rehearsal:
 
     def profiles(self):
         profiles = {}
+        workloads = (
+            ("short", "List the numbers from 1 to 250 separated only by commas. Continue without explanation.", 16),
+            ("long", "Give the ordered list only, separated by commas. " * 16 +
+             "Now list the integers from 1 through 250.", 64),
+        )
         for tenant in TENANTS:
-            case = {"id": f"profile-{tenant}", "tenant": tenant, "class": "batch", "action": "complete",
-                    "prompt": "List the numbers from 1 to 250 separated only by commas. Continue without explanation."}
-            samples = [self.run_request(case, f"profile-{n}") for n in range(4)]
-            check(all(r["state"] == "completed" and r.get("prefill_tokens_per_second") and r.get("decode_tokens_per_second")
-                      for r in samples), f"missing timing samples for {tenant}: {samples}")
             _, overview = self.api(tenant, "/api/capacity")
             cold = next(a["warmup_ms"] for a in overview["actions"] if a["action"] == "expand" and a["warmup_ms"] is not None)
-            profile = {"pack": self.packs[tenant]["digest"], "engine": self.args.engine_version, "device": self.args.device,
-                       "source": "measured", "slots": 1, "samples": len(samples), "fixture_digest": digest(case),
-                       "cold_ms": max(1, cold), "warm_ms": max(1, round(samples[-1]["ttft_ms"])),
-                       "prefill_tokens_per_second": samples[-1]["prefill_tokens_per_second"],
-                       "decode_tokens_per_second": samples[-1]["decode_tokens_per_second"],
-                       "measured_at": datetime.now(timezone.utc).isoformat()}
-            profiles[tenant] = self.api(tenant, "/api/capacity/profiles", profile)[1]
-            self.report.setdefault("profile_samples", {})[tenant] = samples
+            for length, prompt, max_tokens in workloads:
+                case = {"id": f"profile-{tenant}-{length}", "tenant": tenant, "class": "batch",
+                        "action": "complete", "prompt": prompt, "max_tokens": max_tokens}
+                samples = [self.run_request(case, f"profile-{length}-{n}") for n in range(4)]
+                check(all(r["state"] == "completed" and r.get("ttft_ms") and r.get("prefill_tokens_per_second") and
+                          r.get("decode_tokens_per_second") and r["prompt"] and r["generated"] for r in samples),
+                      f"missing timing or token samples for {tenant}/{length}: {samples}")
+                actual_lengths = {(sample["prompt"], sample["generated"]) for sample in samples}
+                check(len(actual_lengths) == 1, f"{tenant}/{length} crossed token length groups: {actual_lengths}")
+                prompt_tokens, output_tokens = next(iter(actual_lengths))
+                profile = {"pack": self.packs[tenant]["digest"], "engine": self.args.engine_version, "device": self.args.device,
+                           "source": "measured", "slots": 1, "samples": len(samples), "fixture_digest": digest(case),
+                           "cold_ms": max(1, cold), "warm_ms": max(1, round(median(r["ttft_ms"] for r in samples))),
+                           "prefill_tokens_per_second": median(r["prefill_tokens_per_second"] for r in samples),
+                           "decode_tokens_per_second": median(r["decode_tokens_per_second"] for r in samples),
+                           "measured_at": datetime.now(timezone.utc).isoformat(),
+                           "workload": {"node_type": "cpu", "prompt_tokens": prompt_tokens, "generated_tokens": output_tokens}}
+                receipt = self.api(tenant, "/api/capacity/profiles", profile)[1]
+                self.report.setdefault("workload_profiles", {}).setdefault(tenant, {})[length] = receipt
+                self.report.setdefault("profile_samples", {}).setdefault(tenant, {})[length] = samples
+                if length == "short":
+                    profiles[tenant] = receipt
         self.report["profiles"] = profiles
         return profiles
 
@@ -322,6 +340,12 @@ class Rehearsal:
         self.report["cancel_after_20"] = self.run_request(case, "exact-cancel-a11")
         check(self.report["cancel_after_20"]["state"] == "partial" and self.report["cancel_after_20"]["generated"] == 20,
               f"incorrect partial token settlement: {self.report['cancel_after_20']}")
+        if self.args.verify_workbench:
+            self.verify_usage_ledger(case, self.report["cancel_after_20"])
+            self.save()
+            subprocess.run(["node", "scripts/profile-browser.cjs", str(self.output)], check=True, timeout=70,
+                           env=os.environ | {"FLEET_BROWSER_ORIGIN": self.origin, "FLEET_BROWSER_ADMIN": self.admin["north"]})
+            return
         self.report["workload"] = workload(self.args.duration)
         self.report["workload_sha256"] = digest(self.report["workload"])
         self.report["configured_outage_s"] = self.args.outage_at
@@ -366,6 +390,33 @@ class Rehearsal:
                 self.report["runs"].append(data)
                 self.save()
                 print(f"{key}: {json.dumps(data['summary'])}", flush=True)
+
+    def verify_usage_ledger(self, case, partial):
+        retry = self.run_request(case | {"id": "retry-after-20", "action": "complete", "retry_of": partial["reservation"]}, "retry-a11")
+        cancelled = self.run_request(case | {"id": "cancel-before-dispatch", "action": "cancel-before-chat"}, "cancel-a11")
+        now = datetime.now(timezone.utc)
+        params = {"from": (now - timedelta(minutes=5)).isoformat(), "until": now.isoformat(), "pool": "chat"}
+        path = "/api/capacity/usage?" + urlencode(params)
+        _, response = self.api("north", path)
+        rows = {entry["reservation_id"]: entry for entry in response["entries"]}
+        self.api("north", path, app=True, expected=403)
+        for result in (partial, retry, cancelled):
+            entry = rows[result["reservation"]]
+            identity = result.get("request") or result["reservation"]
+            _, exact = self.api("north", path + "&" + urlencode({"object": identity}))
+            check(exact["entries"] == [entry], f"ledger lookup did not preserve request identity: {identity}")
+            check(entry["pool"] == "chat" and entry.get("request_id") == result.get("request"), "wrong request or pool in ledger")
+        initial_entry, retry_entry, cancelled_entry = (rows[result["reservation"]] for result in (partial, retry, cancelled))
+        check(initial_entry["request_state"] == "partial" and retry_entry["request_state"] == "completed" and
+              retry_entry["retry_of"] == initial_entry["reservation_id"], "the retry did not retain the original attempt")
+        for result, entry in ((partial, initial_entry), (retry, retry_entry)):
+            check(entry["actual_pool"] == "chat" and entry["usage_id"] == result["reservation"] and
+                  entry["settled_tokens"] == result["prompt"] + result["generated"] and
+                  entry["usage"]["charge_micros"] == result["charge_micros"] and
+                  entry["usage"]["usage_source"] == result["usage_source"], f"ledger did not reconcile the measured settlement: {entry}")
+        check(cancelled_entry["reservation_state"] == "cancelled" and cancelled_entry["settled_tokens"] is None and
+              "usage_id" not in cancelled_entry and "usage" not in cancelled_entry, "an unexecuted cancellation acquired a charge")
+        self.report["usage_ledger"] = {"partial": initial_entry, "retry": retry_entry, "cancelled": cancelled_entry}
 
     def quality(self):
         tenant, alternate, task = "north", "qwen-small-q8", "single-digit-arithmetic"
@@ -492,6 +543,7 @@ def main():
     parser.add_argument("--policy", choices=["fixed", "elastic"])
     parser.add_argument("--outage-at", type=int, default=0)
     parser.add_argument("--quality", action="store_true")
+    parser.add_argument("--verify-workbench", action="store_true")
     args = parser.parse_args()
     if args.duration < 1 or args.warmup < 0 or args.repeat < 1:
         parser.error("positive sample duration and repetitions are required")
