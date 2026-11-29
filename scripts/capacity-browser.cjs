@@ -32,14 +32,17 @@ async function compareDuringQueue(browser, env) {
   const controllers = [];
   const submissions = [];
   const rooms = [];
-  const reserve = async (key, message) => {
+  const createReservation = async (key, input, output) => {
     const response = await fetch(origin + '/inference/reservations', {
       method: 'POST', headers: { ...appHeaders, 'Idempotency-Key': key },
-      body: JSON.stringify({ service_class: 'standard', model: 'upgrade-fixture', input_tokens: 128,
-        max_output_tokens: 8, deadline: new Date(Date.now() + 40000).toISOString(), allowed_fallbacks: [] }),
+      body: JSON.stringify({ service_class: 'standard', model: 'upgrade-fixture', input_tokens: input,
+        max_output_tokens: output, deadline: new Date(Date.now() + 40000).toISOString(), allowed_fallbacks: [] }),
     });
-    const record = await response.json();
-    assert.equal(response.status, 202, JSON.stringify(record));
+    return { status: response.status, record: await response.json() };
+  };
+  const reserve = async (key, message) => {
+    const { status, record } = await createReservation(key, 128, 8);
+    assert.equal(status, 202, JSON.stringify(record));
     const id = record.reservation_id;
     const controller = new AbortController();
     controllers.push(controller);
@@ -67,6 +70,7 @@ async function compareDuringQueue(browser, env) {
   };
   let blocker;
   let queued;
+  let waitingId;
   try {
     for (const width of [1440, 390]) {
       const page = await browser.newPage({ viewport: { width, height: 900 } });
@@ -96,11 +100,30 @@ async function compareDuringQueue(browser, env) {
     const observed = await waitForReservation(queued, ['queued']);
     assert.equal(observed.pool, env.FLEET_BROWSER_POOL);
     assert.equal(observed.queue_reason, 'primary-queue');
+    const budget = await createReservation('browser-capacity-budget', 8, 248);
+    assert.equal(budget.status, 429, JSON.stringify(budget.record));
+    assert.equal(budget.record.queue_reason, 'token-or-queue-budget');
+    const waiting = await createReservation('browser-capacity-awaiting-input', 32, 8);
+    assert.equal(waiting.status, 202, JSON.stringify(waiting.record));
+    waitingId = waiting.record.reservation_id;
+    assert.equal(waiting.record.queue_reason, 'awaiting-input');
     for (const page of pages) {
       const width = page.viewportSize().width;
       await keyboardAction(page, page.getByRole('button', { name: '容量', exact: true }), 'Enter');
-      const request = page.locator('#capacity-reservations').getByRole('button', { name: queued, exact: true });
+      const poolGroup = page.getByRole('region', { name: '主池等待', exact: true });
+      const budgetGroup = page.getByRole('region', { name: '预算或队列上限', exact: true });
+      const inputGroup = page.getByRole('region', { name: '等待应用输入', exact: true });
+      const request = poolGroup.getByRole('button', { name: queued, exact: true });
       await request.locator('xpath=ancestor::tr').getByRole('cell', { name: 'queued', exact: true }).waitFor();
+      await poolGroup.getByText(/就绪实例和空闲槽位/).waitFor();
+      await budgetGroup.getByRole('button', { name: budget.record.reservation_id, exact: true }).waitFor();
+      await budgetGroup.getByText(/剩余输入预算和剩余输出预算/).waitFor();
+      await inputGroup.getByRole('button', { name: waitingId, exact: true }).waitFor();
+      await inputGroup.getByText(/最终期限前提交与预留相符的请求/).waitFor();
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width);
+      if (env.FLEET_TEST_BROWSER_EVIDENCE) await page.locator('#capacity-reservations').screenshot({
+        path: join(env.FLEET_TEST_BROWSER_EVIDENCE, `admission-groups-${width}.png`),
+      });
       await keyboardAction(page, request, 'Enter');
       const detail = page.locator('#capacity-reservation');
       await page.waitForFunction(() => document.activeElement.id === 'capacity-reservation');
@@ -118,10 +141,14 @@ async function compareDuringQueue(browser, env) {
       rooms.push(width);
     }
     return { widths: rooms, reservationId: queued, requestId: observed.request_id, pool: observed.pool,
+      groupedBudget: budget.record.reservation_id, groupedWaitingInput: waitingId,
       poolRevision: observed.pool_revision, queueReason: observed.queue_reason, queueLimitMs: 20000, inputBudget: 4096, outputBudget: 256 };
   } finally {
     for (const controller of controllers.toReversed()) controller.abort();
     await Promise.allSettled(submissions);
+    if (waitingId) await fetch(origin + '/inference/reservations/' + waitingId + '/cancel', {
+      method: 'POST', headers: appHeaders, body: '{}',
+    });
     if (blocker) await waitForReservation(blocker, ['released', 'cancelled', 'failed', 'completed']);
     await Promise.all(pages.map(page => page.context().close()));
   }

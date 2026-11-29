@@ -270,8 +270,65 @@ async function capacity() {
 }
 
 const queueReasons = {'token-or-queue-budget': '预留 Token 或队列预算不足', 'primary-queue': '等待主资源池准入', 'primary-ready': '由主资源池接单',
-  'approved-primary-queue-timeout': '主资源池等待到期，已使用获准替代', 'cancelled-before-dispatch': '分配前已取消', 'deadline-before-input': '提交输入前已到期'};
+  'awaiting-input': '等待应用提交输入', 'primary-queue-timeout': '主资源池等待到期', 'admission-timeout': '请求准入到期',
+  'no-ready-instance': '没有可用实例', 'approved-primary-queue-timeout': '主资源池等待到期，已使用获准替代',
+  'cancelled-before-dispatch': '分配前已取消', 'deadline-before-input': '提交输入前已到期', 'client-disconnected': '客户端已断开'};
 const queueReason = reason => queueReasons[reason] || reason || '暂无原因';
+
+const reservationGroups = [
+  ['pool', '主池等待', '主池须有符合策略的就绪实例和空闲槽位，再按优先级与到达顺序接单。主池期限后，只会尝试获准的替代资源池。', ['primary-queue']],
+  ['budget', '预算或队列上限', '重新获准需同时满足租户排队上限、服务等级的剩余输入预算和剩余输出预算。', ['token-or-queue-budget']],
+  ['input', '等待应用输入', '已预留额度。应用须在最终期限前提交与预留相符的请求。', ['awaiting-input']],
+  ['expired', '未获准的请求', '再次提交须创建新预留，按新请求期限和当时的资源状态重新准入。',
+    ['primary-queue-timeout', 'admission-timeout', 'deadline-before-input', 'no-ready-instance']],
+  ['other', '执行及其他记录', '', []],
+];
+
+function renderReservationGroups(reservations) {
+  const root = byId('capacity-reservations');
+  root.replaceChildren();
+  if (!reservations.length) {
+    root.textContent = '暂无记录';
+    return;
+  }
+  const groups = new Map(reservationGroups.map(([key]) => [key, []]));
+  for (const item of reservations) {
+    const group = ['queued', 'reserved', 'rejected', 'expired'].includes(item.state)
+      ? reservationGroups.find(([, , , reasons]) => reasons.includes(item.queue_reason))
+      : undefined;
+    groups.get(group?.[0] ?? 'other').push(item);
+  }
+  for (const [key, title, condition] of reservationGroups) {
+    const records = groups.get(key);
+    if (!records.length) continue;
+    const section = document.createElement('section');
+    const heading = document.createElement('h3');
+    heading.id = `capacity-queue-${key}-title`;
+    heading.textContent = title;
+    section.setAttribute('aria-labelledby', heading.id);
+    section.append(heading);
+    if (condition) {
+      const text = document.createElement('p');
+      text.className = 'muted';
+      text.textContent = condition;
+      section.append(text);
+    }
+    const scroll = document.createElement('div');
+    scroll.id = `capacity-queue-${key}`;
+    scroll.className = 'scroll';
+    scroll.tabIndex = 0;
+    scroll.setAttribute('aria-labelledby', heading.id);
+    section.append(scroll);
+    root.append(section);
+    table(scroll.id, ['预留', '等级', '模型 / 池', '状态', '准入原因', '预留输入 / 输出', '主池等待期限', '释放时间'], records.map(r => [
+      fleetButton(r.reservation_id, () => {
+        byId('capacity-reservation-id').value = r.reservation_id;
+        return showReservation(r.reservation_id, 'capacity-reservation');
+      }), r.service_class, r.model + ' / ' + (r.actual_pool ?? r.pool), r.state, queueReason(r.queue_reason),
+      r.input_tokens + ' / ' + r.max_output_tokens, date(r.primary_queue_deadline), date(r.released_at),
+    ]));
+  }
+}
 
 function renderCapacity() {
   if (!capacityView) return;
@@ -301,14 +358,7 @@ function renderCapacity() {
   renderProfileComparison();
   const reservations = record.recent_reservations.filter(r => (!model || r.model === model) && (!service || r.service_class === service) &&
     (!(pool || node) || selected.has(r.pool) || selected.has(r.actual_pool)));
-  reservations.sort((first, second) => Number(!['queued', 'reserved', 'rejected'].includes(first.state)) - Number(!['queued', 'reserved', 'rejected'].includes(second.state)));
-  table('capacity-reservations', ['预留', '等级', '模型 / 池', '状态', '准入原因', '预留输入 / 输出', '释放时间'], reservations.map((r) => [
-    fleetButton(r.reservation_id, () => {
-      byId('capacity-reservation-id').value = r.reservation_id;
-      return showReservation(r.reservation_id, 'capacity-reservation');
-    }), r.service_class, r.model + ' / ' + (r.actual_pool ?? r.pool), r.state, queueReason(r.queue_reason),
-    r.input_tokens + ' / ' + r.max_output_tokens, date(r.released_at),
-  ]));
+  renderReservationGroups(reservations);
   table('capacity-actions', ['池 / 决策', '操作', '原因', '实例状态', '触发窗口 / 就绪副本', '预热 / 探针 ms', '时间'], record.actions.filter(a => selected.has(a.pool)).map((a) => [
     a.pool + ' / ' + a.scaling_id, a.action, a.reason, [a.instance_state, a.instance_failure].filter(Boolean).join(' / '), `${date(a.window?.window_start)} / ${a.window?.ready_replicas ?? '—'}`,
     (a.warmup_ms ?? '—') + ' / ' + (a.probe_ms ?? '—'), date(a.created_at),
