@@ -36,6 +36,10 @@ type Tariff struct {
 	OutputMicros uint64 `json:"output_micros_per_million"`
 }
 
+func (t Tariff) estimate(input, output int) uint64 {
+	return (uint64(input)*t.InputMicros + uint64(output)*t.OutputMicros + 999999) / 1000000
+}
+
 type CapacityPool struct {
 	Name       string   `json:"pool"`
 	Revision   uint64   `json:"revision"`
@@ -62,6 +66,8 @@ type ServiceClass struct {
 	Priority     string   `json:"priority"`
 	QueueMS      int      `json:"max_queue_ms"`
 	TTFTMS       int      `json:"target_ttft_ms"`
+	DeadlineMS   int      `json:"max_request_ms,omitempty"`
+	MaxFeeMicros *uint64  `json:"max_fee_micros,omitempty"`
 	InputBudget  int      `json:"input_budget"`
 	OutputBudget int      `json:"output_budget"`
 	Domain       string   `json:"transfer_domain"`
@@ -259,6 +265,8 @@ func (s *Store) PutServiceClass(ctx context.Context, i Identity, c ServiceClass)
 	}
 	if !warehouse.ValidID(c.Name) || !warehouse.ValidID(c.Domain) ||
 		!slices.Contains([]string{"interactive", "batch", "low"}, c.Priority) || c.QueueMS < 100 || c.QueueMS > 120000 ||
+		(c.DeadlineMS != 0 && (c.DeadlineMS < 100 || c.DeadlineMS > 180000)) ||
+		(c.MaxFeeMicros != nil && *c.MaxFeeMicros > 1e12) ||
 		c.TTFTMS < 100 || c.TTFTMS > 180000 || c.InputBudget < 1 || c.InputBudget > 100000000 ||
 		c.OutputBudget < 1 || c.OutputBudget > 100000000 || len(c.Pools) == 0 ||
 		!unique(c.Pools, 32, warehouse.ValidID) || !unique(c.Applications, 128, warehouse.ValidID) ||

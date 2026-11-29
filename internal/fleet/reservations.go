@@ -43,6 +43,8 @@ type Reservation struct {
 	Expires        time.Time   `json:"expires_at"`
 	Created        time.Time   `json:"created_at"`
 	Released       *time.Time  `json:"released_at"`
+	MaxFeeMicros   *uint64     `json:"max_fee_micros,omitempty"`
+	PrimaryQuote   *uint64     `json:"primary_fee_estimate_micros,omitempty"`
 	Usage          *UsageSlice `json:"usage,omitempty"`
 	Replayed       bool        `json:"replayed,omitempty"`
 	digest         string
@@ -104,6 +106,20 @@ func reservationUsage(ctx context.Context, q rowQueryer, tenant, reservation str
 	return &u, err
 }
 
+func readReservationBudget(ctx context.Context, q rowQueryer, tenant string, r *Reservation) error {
+	c, err := fetchClass(ctx, q, tenant, r.Class, r.ClassRevision)
+	if err != nil || c.MaxFeeMicros == nil {
+		return err
+	}
+	p, err := fetchPool(ctx, q, tenant, r.Pool, r.PoolRevision)
+	if err != nil {
+		return err
+	}
+	estimate := p.Tariff.estimate(r.InputTokens, r.OutputTokens)
+	r.MaxFeeMicros, r.PrimaryQuote = c.MaxFeeMicros, &estimate
+	return nil
+}
+
 func (s *Store) Reservation(ctx context.Context, i Identity, id string) (Reservation, error) {
 	if !i.Can("application", "operator") {
 		return Reservation{}, ErrDenied
@@ -118,6 +134,9 @@ func (s *Store) Reservation(ctx context.Context, i Identity, id string) (Reserva
 		}
 		if i.Role == "application" && value.Actor != i.Actor {
 			return Reservation{}, ErrMissing
+		}
+		if err := readReservationBudget(ctx, tx, i.Tenant, &value); err != nil {
+			return Reservation{}, err
 		}
 		value.Usage, err = reservationUsage(ctx, tx, i.Tenant, id)
 		return value, err
@@ -160,7 +179,8 @@ func (s *Store) Reserve(ctx context.Context, i Identity, key string, input Reser
 				return Reservation{}, fmt.Errorf("%w: reservation key reused with different input", ErrConflict)
 			}
 			prior.Replayed = true
-			return prior, nil
+			err = readReservationBudget(ctx, tx, i.Tenant, &prior)
+			return prior, err
 		}
 		if !errors.Is(err, ErrMissing) {
 			return Reservation{}, err
@@ -175,6 +195,12 @@ func (s *Store) Reserve(ctx context.Context, i Identity, key string, input Reser
 		}
 		if !c.Enabled || (len(c.Applications) != 0 && !slices.Contains(c.Applications, i.Actor)) {
 			return Reservation{}, ErrMissing
+		}
+		expires := input.Deadline
+		if c.DeadlineMS != 0 {
+			if limit := now.Add(time.Duration(c.DeadlineMS) * time.Millisecond); limit.Before(expires) {
+				expires = limit
+			}
 		}
 		pools := make([]CapacityPool, 0, len(c.Pools))
 		var primary CapacityPool
@@ -210,24 +236,32 @@ func (s *Store) Reserve(ctx context.Context, i Identity, key string, input Reser
 		if queued >= quota || inputHeld+int64(input.InputTokens) > int64(c.InputBudget) || outputHeld+int64(input.MaxOutput) > int64(c.OutputBudget) {
 			state, reason = "rejected", "token-or-queue-budget"
 		}
+		if c.MaxFeeMicros != nil && primary.Tariff.estimate(input.InputTokens, input.MaxOutput) > *c.MaxFeeMicros {
+			state, reason = "rejected", "request-fee-budget"
+		}
 		raw, err := document(alternatives)
 		if err != nil {
 			return Reservation{}, err
 		}
 		id := randomHex(16)
 		switchAfter := now.Add(time.Duration(c.QueueMS) * time.Millisecond)
-		if switchAfter.After(input.Deadline) {
-			switchAfter = input.Deadline
+		if switchAfter.After(expires) {
+			switchAfter = expires
 		}
 		_, err = tx.ExecContext(ctx, `INSERT INTO inference_reservations(tenant,id,actor,request_key,input_digest,service_class,
 			class_revision,pool,pool_revision,model,task,input_tokens,output_tokens,state,queue_reason,alternatives,switch_after,expires_at,released_at)
 			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,IF(?='rejected',UTC_TIMESTAMP(6),NULL))`, i.Tenant, id, i.Actor, key, digest,
 			c.Name, c.Revision, primary.Name, primary.Revision, input.Model, input.Task, input.InputTokens, input.MaxOutput,
-			state, reason, raw, switchAfter, input.Deadline, state)
+			state, reason, raw, switchAfter, expires, state)
 		if err != nil {
 			return Reservation{}, err
 		}
-		return reservationBy(ctx, tx, i.Tenant, id)
+		value, err := reservationBy(ctx, tx, i.Tenant, id)
+		if err == nil && c.MaxFeeMicros != nil {
+			estimate := primary.Tariff.estimate(input.InputTokens, input.MaxOutput)
+			value.MaxFeeMicros, value.PrimaryQuote = c.MaxFeeMicros, &estimate
+		}
+		return value, err
 	})
 }
 
@@ -248,8 +282,10 @@ func allowedAlternatives(ctx context.Context, tx *sql.Tx, tenant string, c Servi
 		matched := false
 		for _, p := range pools {
 			if id := approved[p.Pack]; p.Model == model && id != "" {
-				result = append(result, poolAlternative{p.Name, p.Revision, id})
 				matched = true
+				if c.MaxFeeMicros == nil || p.Tariff.estimate(input.InputTokens, input.MaxOutput) <= *c.MaxFeeMicros {
+					result = append(result, poolAlternative{p.Name, p.Revision, id})
+				}
 			}
 		}
 		if !matched {

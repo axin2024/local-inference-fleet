@@ -321,6 +321,9 @@ async function capacity() {
   options('capacity-filter-node', [...new Set(record.pools.flatMap(p => p.nodes || []))].map(node => [node, node]), '全部指定节点');
   renderCapacity();
   const admin = identity.role === 'admin';
+  byId('service-policy').hidden = !admin || !record.service_classes.length;
+  options('service-policy-class', record.service_classes.map(service => [service.service_class, service.service_class]));
+  loadServicePolicy();
   byId('scaling-policy').hidden = !admin || !record.pools.length;
   options('scaling-policy-pool', record.pools.map(pool => [pool.pool, pool.pool]));
   loadScalingPolicy();
@@ -330,6 +333,7 @@ async function capacity() {
 }
 
 const queueReasons = {'token-or-queue-budget': '预留 Token 或队列预算不足', 'primary-queue': '等待主资源池准入', 'primary-ready': '由主资源池接单',
+  'request-fee-budget': '主资源池预计费用超过请求上限',
   'awaiting-input': '等待应用提交输入', 'primary-queue-timeout': '主资源池等待到期', 'admission-timeout': '请求准入到期',
   'no-ready-instance': '没有可用实例', 'approved-primary-queue-timeout': '主资源池等待到期，已使用获准替代',
   'cancelled-before-dispatch': '分配前已取消', 'deadline-before-input': '提交输入前已到期', 'client-disconnected': '客户端已断开'};
@@ -337,7 +341,7 @@ const queueReason = reason => queueReasons[reason] || reason || '暂无原因';
 
 const reservationGroups = [
   ['pool', '主池等待', '主池须有符合策略的就绪实例和空闲槽位，再按优先级与到达顺序接单。主池期限后，只会尝试获准的替代资源池。', ['primary-queue']],
-  ['budget', '预算或队列上限', '重新获准需同时满足租户排队上限、服务等级的剩余输入预算和剩余输出预算。', ['token-or-queue-budget']],
+  ['budget', '预算或队列上限', '重新获准需同时满足排队上限、剩余 Token 预算和单次请求的费用上限。', ['token-or-queue-budget', 'request-fee-budget']],
   ['input', '等待应用输入', '已预留额度。应用须在最终期限前提交与预留相符的请求。', ['awaiting-input']],
   ['expired', '未获准的请求', '再次提交须创建新预留，按新请求期限和当时的资源状态重新准入。',
     ['primary-queue-timeout', 'admission-timeout', 'deadline-before-input', 'no-ready-instance']],
@@ -404,10 +408,11 @@ function renderCapacity() {
   table('capacity-pools', ['池 / 修订', '模型', '当前副本范围', '每副本槽位', '引擎', '传输域'], pools.map((p) => [
     p.pool + ' / ' + p.revision, p.model, p.min_replicas + '–' + p.max_replicas, p.slots_per_replica, p.engine, p.transfer_domain,
   ]));
-  table('capacity-classes', ['等级 / 修订', '状态', '优先级', '队列 / 首字目标 ms', '预留预算（输入 / 输出）', '应用', '允许替代'], record.service_classes.filter(c =>
+  table('capacity-classes', ['等级 / 修订', '状态', '优先级', '队列 / 首字目标 ms', '请求期限 ms', '费用上限（微单位）', '预留预算（输入 / 输出）', '应用', '允许替代'], record.service_classes.filter(c =>
     (!service || c.service_class === service) && (!(pool || model || node) || c.pools?.some(name => selected.has(name)))).map((c) => [
     c.service_class + ' / ' + c.service_class_rev, c.enabled ? '启用' : '关闭', c.priority,
-    c.max_queue_ms + ' / ' + c.target_ttft_ms, c.input_budget + ' / ' + c.output_budget, list(c.applications).join(', '), list(c.fallbacks).join(', '),
+    c.max_queue_ms + ' / ' + c.target_ttft_ms, c.max_request_ms ?? '随请求', c.max_fee_micros ?? '未设',
+    c.input_budget + ' / ' + c.output_budget, list(c.applications).join(', ') || '全部', list(c.fallbacks).join(', ') || '无',
   ]));
   const profiles = record.profiles.filter(p => !(pool || service || model || node) || pools.some(entry => entry.pack === p.pack && entry.engine === p.engine));
   table('capacity-profiles', ['画像', '量化 / 引擎', '设备', '来源', '槽位 / 样本', '冷启动 / 热启动 ms', '预填充 / 解码 Token/s', '样本时间', '比较'], profiles.map((p) => [
@@ -440,6 +445,24 @@ const scalingLabels = {expand: '扩容', drain: '缩容排空', backoff: '退避
 const scalingReasons = {'minimum-replicas': '补足最少副本', 'replica-limit': '副本超出新上限', 'idle-windows': '连续空闲窗口',
   'consecutive-overload': '连续窗口负载超限', 'no-compatible-node-capacity': '暂无符合要求的节点容量',
   'replica-start-failed': '上次部署失败', 'node-unavailable-or-removed': '节点不可用或已移出候选范围'};
+
+function selectedServicePolicy() {
+  return capacityView?.service_classes.find(service => service.service_class === value('service-policy-class'));
+}
+
+function loadServicePolicy() {
+  const service = selectedServicePolicy();
+  byId('service-policy-deadline').value = service?.max_request_ms ?? '';
+  byId('service-policy-fee').value = service?.max_fee_micros ?? '';
+  byId('service-policy-apps').value = list(service?.applications).join(', ');
+  byId('service-policy').querySelector('button').disabled = !service;
+  const fallbacks = list(service?.fallbacks).map(id => {
+    const evaluation = capacityView.evaluations.find(item => item.evaluation_id === id);
+    const pool = capacityView.pools.find(item => item.pack === evaluation?.alternate_pack);
+    return [pool?.model, id, evaluation?.revoked_at ? '已撤销' : ''].filter(Boolean).join(' / ');
+  });
+  set('service-policy-current', service ? `当前修订 ${service.service_class_rev} · 允许替代 ${fallbacks.join('，') || '无'}` : '');
+}
 
 function loadScalingPolicy() {
   scalingPolicy = capacityView?.pools.find(pool => pool.pool === value('scaling-policy-pool'));
@@ -626,6 +649,8 @@ async function showReservation(id, target) {
       ['准入限制', queueReason(record.queue_reason)], ['预留输入 / 输出 Token', `${record.input_tokens} / ${record.max_output_tokens}`],
       ['服务等级队列上限', admission && `${admission.max_queue_ms} ms`],
       ['服务等级输入 / 输出预算', admission && `${admission.input_budget} / ${admission.output_budget} Token`],
+      ['预留时每请求费用上限', record.max_fee_micros == null ? undefined : `${record.max_fee_micros} 微单位`],
+      ['主资源池预计费用', record.primary_fee_estimate_micros == null ? undefined : `${record.primary_fee_estimate_micros} 微单位`],
       ['预留开始', date(record.created_at)], ['预留持续时间', Number.isFinite(elapsed) ? `${Math.max(0, elapsed).toLocaleString('zh-CN')} ms` : '—'],
       ['主池等待期限', date(record.primary_queue_deadline)], ['最终期限', date(record.expires_at)], ['释放时间', date(record.released_at)],
       ...usageFacts,
@@ -751,8 +776,8 @@ function resetSession() {
   for (const id of ['plan-pool', 'capacity-outstanding', 'capacity-pools', 'capacity-classes', 'capacity-profiles', 'capacity-reservations',
     'capacity-actions', 'capacity-windows', 'capacity-fair', 'capacity-evaluations', 'plan-meta', 'plan-result', 'plan-actions']) byId(id).replaceChildren();
   for (const id of ['capacity-reservation', 'infer-reservation-receipt', 'export-plan', 'legacy-adopt', 'legacy-result']) byId(id).hidden = true;
-  for (const id of ['scaling-policy', 'scaling-action-detail']) byId(id).hidden = true;
-  for (const id of ['scaling-policy-pool', 'scaling-policy-revision', 'scaling-action-detail']) byId(id).replaceChildren();
+  for (const id of ['service-policy', 'scaling-policy', 'scaling-action-detail']) byId(id).hidden = true;
+  for (const id of ['service-policy-class', 'service-policy-current', 'scaling-policy-pool', 'scaling-policy-revision', 'scaling-action-detail']) byId(id).replaceChildren();
   set('capacity-reservation', '');
   set('infer-reservation-receipt', '');
   set('legacy-result', '');
@@ -792,6 +817,18 @@ eventAction('connect', 'submit', async () => {
 eventAction('reload', 'click', overview);
 eventAction('refresh-metrics', 'click', metrics);
 eventAction('capacity-refresh', 'click', capacity);
+byId('service-policy-class').addEventListener('change', loadServicePolicy);
+eventAction('service-policy', 'submit', async () => {
+  const service = selectedServicePolicy();
+  const deadline = value('service-policy-deadline');
+  const fee = value('service-policy-fee');
+  const saved = await json('/api/capacity/classes/' + encodeURIComponent(service.service_class), {
+    ...service, max_request_ms: deadline === '' ? 0 : Number(deadline), max_fee_micros: fee === '' ? null : Number(fee),
+    applications: value('service-policy-apps').split(',').map(item => item.trim()).filter(Boolean),
+  });
+  await capacity();
+  notice(`${saved.service_class} 的请求约束已保存 · 修订 ${saved.service_class_rev}`);
+});
 byId('scaling-policy-pool').addEventListener('change', loadScalingPolicy);
 eventAction('scaling-policy', 'submit', async () => {
   if (!scalingPolicy) return;

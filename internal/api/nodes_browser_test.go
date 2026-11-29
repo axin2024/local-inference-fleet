@@ -113,6 +113,8 @@ func TestMySQLNodeWorkbench(t *testing.T) {
 	scalingAdmin := fleet.Identity{Tenant: "scaling-workbench", Actor: "fleet-admin", Role: "admin"}
 	scalingCredential, err := store.Provision(ctx, scalingAdmin, time.Hour)
 	check(err)
+	scalingApp, err := store.Provision(ctx, fleet.Identity{Tenant: scalingAdmin.Tenant, Actor: "service-app", Role: "application"}, time.Hour)
+	check(err)
 	scalingPack, err := store.RegisterPack(ctx, scalingAdmin, manifest)
 	check(err)
 	var scalingNodes []fleet.Identity
@@ -127,7 +129,10 @@ func TestMySQLNodeWorkbench(t *testing.T) {
 	}
 	_, err = store.PutPool(ctx, scalingAdmin, fleet.CapacityPool{Name: "replicas", Pack: scalingPack.Digest, Engine: hardware.Engine,
 		Domain: "local", Nodes: []string{"replica-a", "replica-b"}, AllowCPU: true, Max: 1, WindowMS: 1000,
-		CooldownMS: 2000, MaxContext: 2048, Tariff: fleet.Tariff{Revision: 1}})
+		CooldownMS: 2000, MaxContext: 2048, Tariff: fleet.Tariff{Revision: 1, InputMicros: 1000000, OutputMicros: 2000000}})
+	check(err)
+	_, err = store.PutServiceClass(ctx, scalingAdmin, fleet.ServiceClass{Name: "service-demo", Enabled: true, Priority: "interactive",
+		QueueMS: 4000, TTFTMS: 1000, InputBudget: 2048, OutputBudget: 256, Domain: "local", Pools: []string{"replicas"}})
 	check(err)
 	now := time.Now()
 	mux := http.NewServeMux()
@@ -154,7 +159,8 @@ func TestMySQLNodeWorkbench(t *testing.T) {
 	scalingServer := httptest.NewServer(mux)
 	defer scalingServer.Close()
 	command = exec.CommandContext(ctx, "node", "../../scripts/scaling-browser.cjs")
-	command.Env = append(os.Environ(), "FLEET_NODES_ORIGIN="+scalingServer.URL, "FLEET_NODES_ADMIN="+scalingCredential.Token)
+	command.Env = append(os.Environ(), "FLEET_NODES_ORIGIN="+scalingServer.URL, "FLEET_NODES_ADMIN="+scalingCredential.Token,
+		"FLEET_NODES_APP="+scalingApp.Token)
 	output, err = command.CombinedOutput()
 	if err != nil {
 		t.Fatalf("scaling browser: %v\n%s", err, output)

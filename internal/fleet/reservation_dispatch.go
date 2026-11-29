@@ -149,6 +149,10 @@ func settleReservation(ctx context.Context, tx *sql.Tx, tenant string, value Req
 	if r.State != "running" {
 		return nil
 	}
+	c, err := fetchClass(ctx, tx, tenant, r.Class, r.ClassRevision)
+	if err != nil {
+		return err
+	}
 	source := done.UsageSource
 	if source == "" {
 		source = "unreported"
@@ -157,8 +161,9 @@ func settleReservation(ctx context.Context, tx *sql.Tx, tenant string, value Req
 		}
 	}
 	result, err := tx.ExecContext(ctx, `UPDATE capacity_usage SET prompt_tokens=?,generated_tokens=?,usage_source=?,
-		charge_micros=IF(? IS NULL OR ? IS NULL,NULL, (?*input_rate+?*output_rate+999999) DIV 1000000),settled_at=UTC_TIMESTAMP(6)
+		charge_micros=IF(? IS NULL OR ? IS NULL,NULL,
+			LEAST((?*input_rate+?*output_rate+999999) DIV 1000000,COALESCE(?,18446744073709551615))),settled_at=UTC_TIMESTAMP(6)
 		WHERE tenant=? AND reservation=? AND settled_at IS NULL`, done.Prompt, done.Generated, source,
-		done.Prompt, done.Generated, done.Prompt, done.Generated, tenant, r.ID)
+		done.Prompt, done.Generated, done.Prompt, done.Generated, c.MaxFeeMicros, tenant, r.ID)
 	return oneChange(result, err)
 }

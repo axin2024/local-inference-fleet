@@ -57,6 +57,7 @@ func TestCapacityPoliciesMySQL(t *testing.T) {
 	alternate := pool
 	alternate.Name, alternate.Pack, alternate.Revision, alternate.Min, alternate.Max = "fallback", y.Digest, 0, 1, 1
 	alternate.Nodes = []string{first.Actor}
+	alternate.Tariff.OutputMicros = 3000000
 	alternate, err = s.PutPool(ctx, admin, alternate)
 	must(t, err)
 	for _, pack := range []Pack{x, y} {
@@ -165,6 +166,47 @@ func TestCapacityPoliciesMySQL(t *testing.T) {
 		value.Usage.Charge == nil || *value.Usage.Charge != 61 || value.Usage.Source != "engine-stream" {
 		t.Fatalf("partial settlement lost actual counters or rates: %+v %+v", done, value.Usage)
 	}
+	feeLimit := uint64(200)
+	budget := class
+	budget.Name, budget.Revision, budget.DeadlineMS, budget.MaxFeeMicros = "budget", 0, 25000, &feeLimit
+	budget, err = s.PutServiceClass(ctx, admin, budget)
+	must(t, err)
+	limited := input
+	limited.Class, limited.Fallbacks = budget.Name, []string{"secondary"}
+	_, err = s.Reserve(ctx, canary, "fee-scope", limited)
+	wantErr(t, err, ErrMissing)
+	over := limited
+	over.InputTokens = 110
+	rejected, err := s.Reserve(ctx, app, "fee-rejected", over)
+	must(t, err)
+	if rejected.Reason != "request-fee-budget" || rejected.State != "rejected" || rejected.Released == nil ||
+		rejected.PrimaryQuote == nil || *rejected.PrimaryQuote != 206 {
+		t.Fatalf("unaffordable request was not rejected with its quote: %+v", rejected)
+	}
+	reserved, pricedJob := start(app, "fee-compatible", limited)
+	if reserved.PrimaryQuote == nil || *reserved.PrimaryQuote != 196 || len(reserved.alternatives) != 0 ||
+		reserved.Expires.Sub(reserved.Created) > 25*time.Second || !reserved.Expires.Before(limited.Deadline) {
+		t.Fatalf("fee or deadline constraints were not applied: %+v", reserved)
+	}
+	_, err = s.Bind(ctx, app, pricedJob.ID)
+	must(t, err)
+	newLimit := uint64(0)
+	budget.MaxFeeMicros = &newLimit
+	_, err = s.PutServiceClass(ctx, admin, budget)
+	must(t, err)
+	actualPrompt := int64(190)
+	_, err = s.Finish(ctx, app.Tenant, pricedJob.ID, Completion{State: "completed", Generated: &token, Prompt: &actualPrompt})
+	must(t, err)
+	priced, err := s.Reservation(ctx, app, reserved.ID)
+	must(t, err)
+	replay, err := s.Reserve(ctx, app, "fee-compatible", limited)
+	must(t, err)
+	if priced.MaxFeeMicros == nil || *priced.MaxFeeMicros != feeLimit || *priced.Usage.Charge != feeLimit ||
+		*priced.Usage.Prompt != actualPrompt || replay.MaxFeeMicros == nil || *replay.MaxFeeMicros != feeLimit || !replay.Replayed {
+		t.Fatalf("settlement or replay is not tied to the original fee revision: %+v %+v", priced, replay)
+	}
+	t.Logf("request limit: class_rev=%d quote=%d actual_prompt=%d charge=%d rejected_quote=%d", priced.ClassRevision,
+		*priced.PrimaryQuote, *priced.Usage.Prompt, *priced.Usage.Charge, *rejected.PrimaryQuote)
 	input.Fallbacks = []string{"secondary"}
 	switching, request := start(app, "switch", input)
 	_, err = s.db.ExecContext(ctx, `UPDATE inference_reservations SET switch_after=DATE_SUB(UTC_TIMESTAMP(6),INTERVAL 1 SECOND) WHERE tenant=? AND id=?`, app.Tenant, switching.ID)

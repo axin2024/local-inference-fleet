@@ -114,6 +114,18 @@
         </form>
         <p id="capacity-outstanding" class="muted"></p>
         <div id="capacity-pools" class="scroll"></div><div id="capacity-classes" class="scroll"></div>
+        <form id="service-policy" class="stack" hidden>
+          <div class="row">
+            <label>配置服务等级<select id="service-policy-class" required></select></label>
+            <label>请求总期限（ms）<input id="service-policy-deadline" type="number" min="100" max="180000"></label>
+            <label>每请求费用上限（微单位）<input id="service-policy-fee" type="number" min="0" max="1000000000000"></label>
+          </div>
+          <div class="row">
+            <label>获准应用（用逗号分隔）<input id="service-policy-apps"></label>
+            <button type="submit" class="secondary">保存服务等级约束</button>
+          </div>
+          <p id="service-policy-current" class="muted"></p>
+        </form>
       </article>
       <article><h2>性能画像</h2><div id="capacity-profiles" class="scroll"></div><div id="capacity-compare" class="scroll" hidden></div></article>
       <article><h2>排队与用量</h2><div id="capacity-reservations"></div>
