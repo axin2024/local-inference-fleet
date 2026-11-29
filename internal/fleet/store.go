@@ -102,7 +102,9 @@ func (s *Store) Close() error { return s.db.Close() }
 
 func (s *Store) Ready(ctx context.Context) error {
 	var value int
-	return s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM inference_reservations WHERE id=''").Scan(&value)
+	return s.db.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM inference_reservations WHERE id='')
+		+ (SELECT COUNT(protected_cache_packs) FROM nodes WHERE id='')
+		+ (SELECT COUNT(import_receipt) FROM packs WHERE digest='')`).Scan(&value)
 }
 
 type Identity struct {

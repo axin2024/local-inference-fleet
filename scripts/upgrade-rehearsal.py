@@ -168,7 +168,7 @@ def run(args):
         close_process(legacy_control)
         cli(current, "migrate")
         schema = sql("fleet_test", "SELECT version FROM schema_migrations")
-        check(schema == "4", "current schema migration incomplete")
+        check(schema == "5", "current schema migration incomplete")
         latest_control, origin = serve(current, registry, source_dsn)
 
         def verify(origin):

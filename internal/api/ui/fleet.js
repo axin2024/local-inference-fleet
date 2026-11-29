@@ -5,6 +5,7 @@ const value = (id) => byId(id).value.trim();
 const set = (id, text) => { byId(id).textContent = text; };
 const list = (items) => items ?? [];
 const bytes = (amount) => amount == null ? '—' : (amount / 1048576).toLocaleString('zh-CN', { maximumFractionDigits: 1 }) + ' MiB';
+const exactBytes = amount => `${amount.toLocaleString('zh-CN')} B`;
 const date = (stamp) => stamp ? new Date(stamp).toLocaleString('zh-CN') : '—';
 let credential = '';
 let activeTab = 'overview';
@@ -139,6 +140,21 @@ function facts(pairs) {
   return result;
 }
 
+function protectedCache(node) {
+  if (!node.available) return '等待有效心跳';
+  if (node.protected_cache_packs == null) return '节点未上报受保护项';
+  if (!node.protected_cache_packs.length) return '当前无受保护项';
+  const items = document.createElement('ul');
+  items.className = 'cache-list';
+  for (const digest of node.protected_cache_packs) {
+    const item = document.createElement('li');
+    const pack = packs.find(pack => pack.digest === digest);
+    item.textContent = pack ? `${pack.manifest.model} / ${pack.manifest.version} · ${digest}` : digest;
+    items.append(item);
+  }
+  return items;
+}
+
 function renderNodes() {
   const root = byId('nodes');
   const cards = nodes.map(node => {
@@ -162,11 +178,53 @@ function renderNodes() {
       ['显存预算', hasHardware ? bytes(node.vram_bytes) : '待上报'],
       ['磁盘空闲', hasHardware ? bytes(node.disk_free_bytes) : '待上报'],
       ['分发预算', node.disk_budget_bytes == null ? '暂无预算记录' : bytes(node.disk_budget_bytes)],
+      ['受保护模型包', protectedCache(node)],
     ]));
     return card;
   });
   root.replaceChildren(...cards);
   if (!cards.length) root.textContent = '暂无节点';
+}
+
+function confirmedTransfer(item) {
+  if (item.reused_bytes === 0 && item.fetched_bytes === 0) return '暂无已确认传输量';
+  const volumes = `${exactBytes(item.reused_bytes)} / ${exactBytes(item.fetched_bytes)}`;
+  return ['pending', 'fetching'].includes(item.state) ? `上次回执 ${volumes}` : volumes;
+}
+
+function renderPacks() {
+  const cards = packs.map(pack => {
+    const {manifest, digest, import_receipt: receipt} = pack;
+    const card = document.createElement('section');
+    card.className = 'fact-panel pack-card';
+    card.dataset.pack = digest;
+    const title = document.createElement('h3');
+    title.textContent = `${manifest.model} · ${manifest.version} · ${manifest.quantization}`;
+    const total = manifest.files.reduce((sum, file) => sum + file.bytes, 0);
+    let progress = '历史登记暂无导入回执';
+    if (receipt) {
+      progress = document.createElement('div');
+      const meter = document.createElement('progress');
+      meter.setAttribute('aria-label', `${manifest.model} ${manifest.version} 已校验导入量`);
+      meter.max = total;
+      meter.value = receipt.reused_bytes + receipt.fetched_bytes;
+      const result = document.createElement('div');
+      result.textContent = `已校验 ${exactBytes(meter.value)} / ${exactBytes(total)} · 剩余 ${exactBytes(receipt.remaining_bytes)}`;
+      const source = document.createElement('div');
+      source.textContent = `复用 ${exactBytes(receipt.reused_bytes)} · 写入 ${exactBytes(receipt.fetched_bytes)} · ${receipt.imported_by} · ${date(receipt.verified_at)}`;
+      progress.append(meter, result, source);
+    }
+    card.append(title, facts([
+      ['授权许可', manifest.license], ['授权确认人', pack.accepted_by], ['版本摘要', digest],
+      ['登记时间', date(pack.created_at)], ['上下文上限', `${manifest.max_context.toLocaleString('zh-CN')} tokens`],
+      ['执行资源', `${manifest.resources.slots} 槽 · ${manifest.resources.cpu_allowed ? '允许 CPU' : '需要 GPU'}`],
+      ['内存 / 显存', `${bytes(manifest.resources.ram_bytes)} / ${bytes(manifest.resources.vram_bytes)}`],
+      ['模型文件', `${manifest.files.length} 个 · ${exactBytes(total)}`],
+      ['导入进度', progress],
+    ]));
+    return card;
+  });
+  byId('packs').replaceChildren(...(cards.length ? cards : ['暂无登记的模型包']));
 }
 
 function instanceDetails(item, focus = false) {
@@ -188,7 +246,7 @@ function instanceDetails(item, focus = false) {
     ['节点', item.node], ['最近心跳', date(scope?.last_heartbeat)], ['实例状态', item.state], ['调度条件', eligibility],
     ['探针耗时', item.probe_ms == null ? '暂无探针结果' : `${item.probe_ms} ms`],
     ['模型版本', pack?.manifest.version], ['模型包摘要', item.pack], ['执行方式', item.execution],
-    ['复用 / 拉取', `${bytes(item.reused_bytes)} / ${bytes(item.fetched_bytes)}`], ['失败原因', item.failure ? deploymentFailure(item) : '—'],
+    ['已确认复用 / 拉取', confirmedTransfer(item)], ['失败原因', item.failure ? deploymentFailure(item) : '—'],
   ];
   if (link) values.push(['路由', link]);
   byId('instance-facts').replaceWith(Object.assign(facts(values), {id: 'instance-facts'}));
@@ -222,15 +280,12 @@ async function overview() {
   set('slots', ready.reduce((sum, item) => sum + item.slots - item.used_slots, 0));
   set('versions', packs.length);
   renderNodes();
-  table('instances', ['实例', '节点', '状态', '执行', '槽位', '探针 ms', '复用 / 下载', '操作'], instances.map((item) => [
+  table('instances', ['实例', '节点', '状态', '执行', '槽位', '探针 ms', '已确认复用 / 拉取', '操作'], instances.map((item) => [
     fleetButton(item.id, () => instanceDetails(item, true)), item.node, item.failure ? item.state + ' / ' + deploymentFailure(item) : item.state, item.execution,
-    item.used_slots + ' / ' + item.slots, item.probe_ms, bytes(item.reused_bytes) + ' / ' + bytes(item.fetched_bytes), drainButton(item),
+    item.used_slots + ' / ' + item.slots, item.probe_ms, confirmedTransfer(item), drainButton(item),
   ]));
   if (selectedInstance) instanceDetails(instances.find(item => item.id === selectedInstance));
-  summaries('packs', packs.map(({ manifest, digest }) => [
-    [manifest.model, manifest.version, manifest.quantization].join(' · '),
-    manifest.license + ' · ' + digest,
-  ]));
+  renderPacks();
   options('deploy-node', nodes.filter((item) => item.available).map((item) => [item.id, item.id]));
   const versions = packs.map(({ manifest, digest }) => [manifest.model + ' / ' + manifest.version, digest]);
   options('deploy-pack', versions);

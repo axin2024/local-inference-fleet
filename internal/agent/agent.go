@@ -11,8 +11,10 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -46,6 +48,7 @@ type Agent struct {
 	client   *http.Client
 	session  string
 	lastBeat atomic.Int64
+	staging  atomic.Pointer[string]
 	permitMu sync.Mutex
 	used     map[string]time.Time
 }
@@ -147,6 +150,10 @@ func (a *Agent) beat(ctx context.Context) error {
 		return err
 	}
 	hardware.Disk, hardware.DiskBudget = free, &budget
+	protected := a.protectedPacks(a.staging.Load())
+	digests := slices.AppendSeq(make([]string, 0, len(protected)), maps.Keys(protected))
+	slices.Sort(digests)
+	hardware.ProtectedPacks = &digests
 	input := struct {
 		session
 		Hardware fleet.Hardware `json:"hardware"`
@@ -235,9 +242,18 @@ func (a *Agent) execute(parent context.Context, work fleet.Instance) {
 	}
 }
 
-func (a *Agent) stage(ctx context.Context, manifest warehouse.Manifest, digest string) (warehouse.Progress, error) {
+func (a *Agent) protectedPacks(staging *string) map[string]bool {
 	protected := a.pool.LoadedPacks()
-	protected[digest] = true
+	if staging != nil {
+		protected[*staging] = true
+	}
+	return protected
+}
+
+func (a *Agent) stage(ctx context.Context, manifest warehouse.Manifest, digest string) (warehouse.Progress, error) {
+	a.staging.Store(&digest)
+	defer a.staging.Store(nil)
+	protected := a.protectedPacks(&digest)
 	for {
 		_, free, err := a.space()
 		if err != nil {

@@ -3,6 +3,7 @@ package fleet
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -27,14 +28,15 @@ type Node struct {
 }
 
 type Hardware struct {
-	Engine     string `json:"engine"`
-	Device     string `json:"device"`
-	CUDA       bool   `json:"cuda"`
-	RAM        int64  `json:"ram_bytes"`
-	VRAM       int64  `json:"vram_bytes"`
-	Disk       int64  `json:"disk_free_bytes"`
-	DiskBudget *int64 `json:"disk_budget_bytes"`
-	DevicePPM  *int   `json:"device_usage_ppm"`
+	Engine         string    `json:"engine"`
+	Device         string    `json:"device"`
+	CUDA           bool      `json:"cuda"`
+	RAM            int64     `json:"ram_bytes"`
+	VRAM           int64     `json:"vram_bytes"`
+	Disk           int64     `json:"disk_free_bytes"`
+	DiskBudget     *int64    `json:"disk_budget_bytes"`
+	DevicePPM      *int      `json:"device_usage_ppm"`
+	ProtectedPacks *[]string `json:"protected_cache_packs,omitempty"`
 }
 
 func ValidateEndpoint(origin string) (*url.URL, error) {
@@ -85,7 +87,8 @@ func (s *Store) ConfigureNode(ctx context.Context, i Identity, id, origin string
 		result := Node{ID: id, Epoch: epoch + 1, Endpoint: endpoint.String()}
 		_, err = tx.ExecContext(ctx, `INSERT INTO nodes(tenant,id,epoch,endpoint,engine,device) VALUES(?,?,?,?,'','')
 			ON DUPLICATE KEY UPDATE epoch=?,endpoint=?,retired=FALSE,engine='',device='',cuda=FALSE,ram_bytes=0,
-			vram_bytes=0,disk_free=0,disk_budget_bytes=NULL,device_usage_ppm=NULL,agent_session=NULL,last_heartbeat=NULL`, i.Tenant, id, result.Epoch, result.Endpoint,
+			vram_bytes=0,disk_free=0,disk_budget_bytes=NULL,device_usage_ppm=NULL,protected_cache_packs=NULL,agent_session=NULL,last_heartbeat=NULL`,
+			i.Tenant, id, result.Epoch, result.Endpoint,
 			result.Epoch, result.Endpoint)
 		if err != nil {
 			return Node{}, err
@@ -128,6 +131,17 @@ func (s *Store) Heartbeat(ctx context.Context, i Identity, epoch uint64, session
 		(h.DevicePPM != nil && (*h.DevicePPM < 0 || *h.DevicePPM > 1_000_000)) {
 		return ErrInvalid
 	}
+	var protected *string
+	if h.ProtectedPacks != nil {
+		if !unique(*h.ProtectedPacks, 2048, warehouse.ValidDigest) {
+			return ErrInvalid
+		}
+		raw, err := document(*h.ProtectedPacks)
+		if err != nil {
+			return err
+		}
+		protected = &raw
+	}
 	_, err := transaction(ctx, s, func(tx *sql.Tx) (bool, error) {
 		if _, _, err := lockTenant(ctx, tx, i.Tenant); err != nil {
 			return false, err
@@ -157,9 +171,9 @@ func (s *Store) Heartbeat(ctx context.Context, i Identity, epoch uint64, session
 				return false, err
 			}
 		}
-		result, err := tx.ExecContext(ctx, `UPDATE nodes SET engine=?,device=?,cuda=?,ram_bytes=?,vram_bytes=?,disk_free=?,disk_budget_bytes=?,device_usage_ppm=?,
+		result, err := tx.ExecContext(ctx, `UPDATE nodes SET engine=?,device=?,cuda=?,ram_bytes=?,vram_bytes=?,disk_free=?,disk_budget_bytes=?,device_usage_ppm=?,protected_cache_packs=?,
 			last_heartbeat=UTC_TIMESTAMP(6),agent_session=? WHERE tenant=? AND id=? AND epoch=? AND retired=FALSE`,
-			h.Engine, h.Device, h.CUDA, h.RAM, h.VRAM, h.Disk, h.DiskBudget, h.DevicePPM, session, i.Tenant, i.Actor, epoch)
+			h.Engine, h.Device, h.CUDA, h.RAM, h.VRAM, h.Disk, h.DiskBudget, h.DevicePPM, protected, session, i.Tenant, i.Actor, epoch)
 		if err := oneChange(result, err); err != nil {
 			return false, err
 		}
@@ -177,7 +191,7 @@ func (s *Store) Nodes(ctx context.Context, i Identity) ([]Node, error) {
 		return nil, ErrDenied
 	}
 	rows, err := s.db.QueryContext(ctx, `SELECT id,epoch,retired,endpoint,engine,device,cuda,ram_bytes,vram_bytes,disk_free,disk_budget_bytes,
-		device_usage_ppm,last_heartbeat,COALESCE(NOT retired AND last_heartbeat>DATE_SUB(UTC_TIMESTAMP(6),INTERVAL ? SECOND),FALSE)
+		device_usage_ppm,protected_cache_packs,last_heartbeat,COALESCE(NOT retired AND last_heartbeat>DATE_SUB(UTC_TIMESTAMP(6),INTERVAL ? SECOND),FALSE)
 		FROM nodes WHERE tenant=? ORDER BY id LIMIT 256`, int(HeartbeatTTL/time.Second), i.Tenant)
 	if err != nil {
 		return nil, err
@@ -186,9 +200,15 @@ func (s *Store) Nodes(ctx context.Context, i Identity) ([]Node, error) {
 	values := make([]Node, 0)
 	for rows.Next() {
 		var n Node
+		var protected []byte
 		if err := rows.Scan(&n.ID, &n.Epoch, &n.Retired, &n.Endpoint, &n.Engine, &n.Device, &n.CUDA, &n.RAM, &n.VRAM,
-			&n.Disk, &n.DiskBudget, &n.DevicePPM, &n.LastBeat, &n.Available); err != nil {
+			&n.Disk, &n.DiskBudget, &n.DevicePPM, &protected, &n.LastBeat, &n.Available); err != nil {
 			return nil, err
+		}
+		if protected != nil && n.Available {
+			if err := json.Unmarshal(protected, &n.ProtectedPacks); err != nil {
+				return nil, err
+			}
 		}
 		values = append(values, n)
 	}
@@ -200,9 +220,24 @@ type Pack struct {
 	Manifest   warehouse.Manifest `json:"manifest"`
 	AcceptedBy string             `json:"accepted_by"`
 	Created    time.Time          `json:"created_at"`
+	Import     *ImportReceipt     `json:"import_receipt,omitempty"`
+}
+
+type ImportReceipt struct {
+	warehouse.Progress
+	ImportedBy string    `json:"imported_by"`
+	VerifiedAt time.Time `json:"verified_at"`
 }
 
 func (s *Store) RegisterPack(ctx context.Context, i Identity, manifest warehouse.Manifest) (Pack, error) {
+	return s.registerPack(ctx, i, manifest, nil)
+}
+
+func (s *Store) RegisterImportedPack(ctx context.Context, i Identity, manifest warehouse.Manifest, progress warehouse.Progress) (Pack, error) {
+	return s.registerPack(ctx, i, manifest, &progress)
+}
+
+func (s *Store) registerPack(ctx context.Context, i Identity, manifest warehouse.Manifest, progress *warehouse.Progress) (Pack, error) {
 	if !i.Can() {
 		return Pack{}, ErrDenied
 	}
@@ -210,19 +245,42 @@ func (s *Store) RegisterPack(ctx context.Context, i Identity, manifest warehouse
 	if err != nil {
 		return Pack{}, fmt.Errorf("%w: %v", ErrInvalid, err)
 	}
+	var receipt *string
+	if progress != nil {
+		var total int64
+		for _, file := range manifest.Files {
+			total += file.Bytes
+		}
+		if progress.Digest != digest || progress.Remaining != 0 || progress.Reused < 0 || progress.Reused > total ||
+			progress.Fetched != total-progress.Reused {
+			return Pack{}, ErrInvalid
+		}
+		raw, err := document(ImportReceipt{Progress: *progress, ImportedBy: i.Actor, VerifiedAt: time.Now().UTC()})
+		if err != nil {
+			return Pack{}, err
+		}
+		receipt = &raw
+	}
 	return transaction(ctx, s, func(tx *sql.Tx) (Pack, error) {
 		if _, _, err := lockTenant(ctx, tx, i.Tenant); err != nil {
 			return Pack{}, err
 		}
 		prior, err := packRow(ctx, tx, i.Tenant, digest)
 		if err == nil {
+			if prior.Import == nil && receipt != nil {
+				_, err := tx.ExecContext(ctx, `UPDATE packs SET import_receipt=? WHERE tenant=? AND digest=?`, receipt, i.Tenant, digest)
+				if err != nil {
+					return Pack{}, err
+				}
+				return packRow(ctx, tx, i.Tenant, digest)
+			}
 			return prior, nil
 		}
 		if !errors.Is(err, ErrMissing) {
 			return Pack{}, err
 		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO packs(tenant,digest,model,version,license,manifest,accepted_by) VALUES(?,?,?,?,?,?,?)`,
-			i.Tenant, digest, manifest.Model, manifest.Version, manifest.License, string(content), i.Actor)
+		_, err = tx.ExecContext(ctx, `INSERT INTO packs(tenant,digest,model,version,license,manifest,accepted_by,import_receipt) VALUES(?,?,?,?,?,?,?,?)`,
+			i.Tenant, digest, manifest.Model, manifest.Version, manifest.License, string(content), i.Actor, receipt)
 		if err != nil {
 			return Pack{}, conflict(err)
 		}
@@ -238,14 +296,21 @@ type rowQueryer interface {
 }
 
 func packRow(ctx context.Context, q rowQueryer, tenant, digest string) (Pack, error) {
+	return scanPack(q.QueryRowContext(ctx, `SELECT digest,manifest,accepted_by,created_at,import_receipt FROM packs WHERE tenant=? AND digest=?`, tenant, digest))
+}
+
+func scanPack(row scanner) (Pack, error) {
 	var result Pack
 	var raw string
-	err := q.QueryRowContext(ctx, `SELECT digest,manifest,accepted_by,created_at FROM packs WHERE tenant=? AND digest=?`, tenant, digest).
-		Scan(&result.Digest, &raw, &result.AcceptedBy, &result.Created)
+	var receipt []byte
+	err := row.Scan(&result.Digest, &raw, &result.AcceptedBy, &result.Created, &receipt)
 	if err != nil {
 		return result, missing(err)
 	}
 	result.Manifest, err = warehouse.ReadManifest(strings.NewReader(raw))
+	if err == nil && receipt != nil {
+		err = json.Unmarshal(receipt, &result.Import)
+	}
 	return result, err
 }
 
@@ -271,7 +336,7 @@ func (s *Store) Packs(ctx context.Context, i Identity) ([]Pack, error) {
 	if !i.Can("operator") {
 		return nil, ErrDenied
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT digest,manifest,accepted_by,created_at FROM packs
+	rows, err := s.db.QueryContext(ctx, `SELECT digest,manifest,accepted_by,created_at,import_receipt FROM packs
 		WHERE tenant=? ORDER BY created_at DESC,digest LIMIT 100`, i.Tenant)
 	if err != nil {
 		return nil, err
@@ -279,12 +344,7 @@ func (s *Store) Packs(ctx context.Context, i Identity) ([]Pack, error) {
 	defer rows.Close()
 	values := make([]Pack, 0)
 	for rows.Next() {
-		var p Pack
-		var raw string
-		if err := rows.Scan(&p.Digest, &raw, &p.AcceptedBy, &p.Created); err != nil {
-			return nil, err
-		}
-		p.Manifest, err = warehouse.ReadManifest(strings.NewReader(raw))
+		p, err := scanPack(rows)
 		if err != nil {
 			return nil, err
 		}

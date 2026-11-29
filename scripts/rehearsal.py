@@ -135,7 +135,8 @@ def run(args):
                     "-cache", root / node, "-engine", Path(args.engine).resolve(), "-engine-version", args.engine_version,
                     "-ram", 3 << 30, "-threads", args.threads,
                     extra={"FLEET_NODE_DISPATCH_KEY": secret, "FLEET_NODE_TOKEN": credentials(node, "node")})
-        wait_until("two node heartbeats", lambda: sum(n["available"] for n in api("/api/nodes")) == 2)
+        wait_until("two empty cache protection snapshots", lambda: sum(
+            n["available"] and n.get("protected_cache_packs") == [] for n in api("/api/nodes")) == 2)
 
         def build_pack(version, source, quantization, expected):
             source_dir = root / version
@@ -203,6 +204,18 @@ def run(args):
         check(batch["items"][2]["error_kind"] == "not-found" and len(batch["items"]) == 3, "missing target lost its per-node decision")
         first, replica = [item["instance"]["id"] for item in batch["items"][:2]]
         ready = [instance(first, "ready"), instance(replica, "ready")]
+        size = v1["manifest"]["files"][0]["bytes"]
+        import_receipt = next(pack["import_receipt"] for pack in api("/api/packs") if pack["digest"] == v1["digest"])
+        check(import_receipt["fetched_bytes"] == size and import_receipt["reused_bytes"] == import_receipt["remaining_bytes"] == 0,
+              "registry import receipt did not track the verified file")
+        check(all(item["fetched_bytes"] == size and item["reused_bytes"] == 0 for item in ready),
+              "initial node transfer receipt did not track the verified file")
+
+        def protected_cache():
+            nodes = {item["id"]: item.get("protected_cache_packs") for item in api("/api/nodes") if item["available"]}
+            return nodes if nodes == {"node-a": [v1["digest"]], "node-b": [v1["digest"]]} else None
+
+        protected = wait_until("loaded model protected on both nodes", protected_cache)
         def file_hash(path):
             digest = hashlib.sha256()
             with path.open("rb") as source:
@@ -344,6 +357,7 @@ def run(args):
         check(set(benchmark_ids.values()).issubset({item["id"] for item in exported["benchmarks"]}), "benchmark rows missing from export")
         summary = {"engine": args.engine_version, "device": "CPU", "threads_per_engine": args.threads,
                    "duration_s": round(secs, 3), "versions": model_stats, "instances": ready,
+                   "initial_cache_protection": protected, "import_receipt": import_receipt,
                    "routes": [1, 2, 3, 4], "failed_probe": True, "old_stream_completed": True,
                    "cross_tenant_http_status": 404, "generated_request_count": len(measurements),
                    "engine_names": [n["engine"] for n in api("/api/nodes")], "deployment_batch": batch["id"],

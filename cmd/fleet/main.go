@@ -232,7 +232,7 @@ func importPackage(ctx context.Context, args []string) error {
 	if err != nil {
 		return err
 	}
-	entry, err := store.RegisterPack(ctx, identity, value)
+	entry, err := store.RegisterImportedPack(ctx, identity, value, progress)
 	if err != nil {
 		return err
 	}

@@ -55,6 +55,10 @@ pre{font-size:13px;line-height:1.6;white-space:pre-wrap;overflow-wrap:anywhere;b
 .node-grid section{min-width:0;overflow-wrap:anywhere;border:1px solid var(--line);background:#f8f9fc;border-radius:8px;padding:12px}
 .node-grid h3{margin:0 0 8px;font-size:1rem}
 .node-grid time{font-variant-numeric:tabular-nums}
+.cache-list{list-style:none;margin:0;padding:0}
+.cache-list li + li{margin-top:6px}
+.pack-card{margin-top:0}
+.pack-card progress{width:min(100%,12rem);accent-color:var(--blue)}
 #sampling-chart{width:min(100%,680px);height:auto;display:block;margin-block:10px;border:1px solid var(--line);background:#fafbfe;border-radius:6px}
 #sampling-chart[hidden]{display:none}
 #sampling-summary,#route-summary{margin-block:8px;overflow-wrap:anywhere}
