@@ -20,6 +20,7 @@ let requestBefore;
 let pendingBatch;
 let pendingRoute;
 let displayedRoute;
+let routeLookup;
 let lastBatch;
 let batchRetries = new Map();
 let capacityView;
@@ -529,6 +530,7 @@ function resetSession() {
   pendingBatch = undefined;
   pendingRoute = undefined;
   displayedRoute = undefined;
+  routeLookup = undefined;
   lastBatch = undefined;
   batchRetries.clear();
   timelineObject = '';
@@ -796,13 +798,15 @@ function routePackRows(route) {
   }));
 }
 
-function displayRoute(route) {
+function displayRoute(route, preserveDraft = false) {
   displayedRoute = route;
   hideRollbackTarget();
   set('route-raw', JSON.stringify(route, null, 2));
   byId('route-output').hidden = false;
-  byId('route-revision').value = route.revision ?? 0;
-  byId('weights').value = list(route.weights).map((item) => item.pack + ' ' + item.percent).join('\n');
+  if (!preserveDraft) {
+    byId('route-revision').value = route.revision ?? 0;
+    byId('weights').value = list(route.weights).map((item) => item.pack + ' ' + item.percent).join('\n');
+  }
   set('route-summary', route.revision ? `${route.model} · 生效修订 ${route.revision} · ${date(route.created_at)}` +
     (route.rollback_of ? ` · 回滚至修订 ${route.rollback_of} 的分流配置` : '') : '此模型暂无路由修订');
   set('route-observation-summary', route.revision ? '正在读取请求回执' : '');
@@ -841,6 +845,10 @@ async function loadRouteObservations(route) {
 async function loadRoute() {
   const path = routePath();
   const model = value('route-model');
+  const draftFields = ['route-revision', 'weights', 'rollback'].map(id => byId(id));
+  const draft = draftFields.map(field => field.value);
+  const priorRoute = displayedRoute;
+  const lookup = routeLookup = Symbol();
   let route;
   try {
     route = await json(path);
@@ -848,12 +856,17 @@ async function loadRoute() {
     if (error.status !== 404) throw error;
     route = { revision: 0, weights: [] };
   }
-  if (model !== value('route-model')) return;
-  displayRoute(route);
+  if (lookup !== routeLookup || model !== value('route-model') || priorRoute !== displayedRoute) return;
+  const changedWhileReading = draftFields.some((field, index) => field.value !== draft[index]);
+  displayRoute(route, changedWhileReading);
   await loadRouteObservations(route);
 }
 eventAction('route-detail', 'click', loadRoute);
-for (const id of ['route-model', 'rollback']) byId(id).addEventListener('input', hideRollbackTarget);
+byId('route-model').addEventListener('input', () => {
+  routeLookup = undefined;
+  hideRollbackTarget();
+});
+byId('rollback').addEventListener('input', hideRollbackTarget);
 eventAction('route-target', 'click', async () => {
   const path = routePath();
   const model = value('route-model');

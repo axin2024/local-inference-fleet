@@ -179,15 +179,38 @@ async function rehearseCanary(page, env) {
 
   await release();
   await page.locator('#route-model').fill(model);
-  await loadRoute();
   await routeSummary.filter({ hasText: /生效修订 1/ }).waitFor();
-  await page.locator('#weights').fill(`${base} 75\n${canary} 25`);
-  await publish();
+  const routeURL = new URL(`/api/routes/${model}`, env.FLEET_BROWSER_ORIGIN).href;
+  let releaseRead;
+  const holdRead = new Promise(resolve => { releaseRead = resolve; });
+  await page.route(routeURL, async route => { await holdRead; await route.continue(); }, { times: 1 });
+  const readStarted = page.waitForRequest(request => request.method() === 'GET' && request.url() === routeURL);
+  const updatedObservations = page.waitForResponse(response => response.url().includes(`/api/requests?model=${model}`));
+  const draft = `${base} 75\n${canary} 25`;
+  try {
+    await loadRoute();
+    await readStarted;
+    await page.locator('#weights').fill(draft);
+  } finally {
+    releaseRead();
+  }
+  await updatedObservations;
+  assert.equal(await page.locator('#weights').inputValue(), draft, 'A delayed read replaced the existing route draft');
+  const [published] = await Promise.all([
+    page.waitForResponse(response => response.url() === routeURL && response.request().method() === 'POST'),
+    publish(),
+  ]);
+  assert.equal(published.status(), 200);
+  assert.deepEqual((await published.json()).weights, traffic.map(([pack, percent]) => ({ pack, percent })));
   await routeSummary.filter({ hasText: /生效修订 2/ }).waitFor();
   const routeTable = page.locator('#route-packs');
-  const candidate = routeTable.getByRole('row', { name: /^candidate\s/ });
-  const baseline = routeTable.getByRole('row', { name: /^old\s/ });
-  await candidate.getByRole('cell', { name: '25%', exact: true }).waitFor();
+  const candidate = routeTable.getByRole('row').filter({ has: page.getByRole('cell', { name: 'candidate', exact: true }) });
+  const baseline = routeTable.getByRole('row').filter({ has: page.getByRole('cell', { name: 'old', exact: true }) });
+  try {
+    await candidate.getByRole('cell', { name: '25%', exact: true }).waitFor();
+  } catch (error) {
+    throw new Error(`Canary comparison rendered: ${(await routeTable.innerText()).trim()}`, { cause: error });
+  }
   await candidate.getByRole('cell', { name: '11', exact: true }).waitFor();
   await baseline.getByRole('cell', { name: '75%', exact: true }).waitFor();
   await baseline.getByRole('cell', { name: '5', exact: true }).waitFor();
@@ -216,7 +239,7 @@ async function rehearseCanary(page, env) {
   receipts.push(await dispatch(requestKey('post-rollback', canary), 'What is 2 plus 2?', { status: 200, version: 'old', revision: 3 }));
   await loadRoute();
   await baseline.locator('[data-pack]').filter({ hasText: /^1 \/ 0$/ }).waitFor();
-  return { canaryRevision: 2, configuredShares: { old: 75, candidate: 25 }, rollbackRevision: 3, rollbackOf: 1, receipts };
+  return { canaryRevision: 2, configuredShares: { old: 75, candidate: 25 }, keptDraftDuringRefresh: true, rollbackRevision: 3, rollbackOf: 1, receipts };
 }
 
 async function run() {
@@ -300,6 +323,17 @@ async function run() {
           await current.getByRole('button', {name: '容量', exact: true}).click();
         },
         milestones: ['navigation', 'operator credential entry', 'capacity tab selected', 'pool data visible'],
+        loadedTabs: {
+          switches: [{
+            label: '集群 → 已加载容量',
+            control: '[data-tab="capacity"]',
+            feedback: '#capacity-pools tbody',
+            prepare: async page => {
+              await page.locator('#capacity-pools tbody').waitFor();
+              await page.locator('[data-tab="overview"]').click();
+            },
+          }],
+        },
       });
     }
     process.stdout.write(JSON.stringify({checks: ['pool-listed', 'planner-compares-same-window', 'plan-download',
