@@ -26,6 +26,8 @@ let lastBatch;
 let batchRetries = new Map();
 let capacityView;
 let capacityFair = [];
+let scalingPolicy;
+let scalingAction;
 let selectedInstance;
 let instances = [];
 const profileSelection = new Set();
@@ -319,6 +321,9 @@ async function capacity() {
   options('capacity-filter-node', [...new Set(record.pools.flatMap(p => p.nodes || []))].map(node => [node, node]), '全部指定节点');
   renderCapacity();
   const admin = identity.role === 'admin';
+  byId('scaling-policy').hidden = !admin || !record.pools.length;
+  options('scaling-policy-pool', record.pools.map(pool => [pool.pool, pool.pool]));
+  loadScalingPolicy();
   for (const option of byId('capacity-type').options) option.disabled = !admin && option.value !== 'profiles';
   if (!admin) byId('capacity-type').value = 'profiles';
   updateConfigType();
@@ -415,9 +420,12 @@ function renderCapacity() {
     (!(pool || node) || selected.has(r.pool) || selected.has(r.actual_pool)));
   renderReservationGroups(reservations);
   table('capacity-actions', ['池 / 决策', '操作', '原因', '实例状态', '触发窗口 / 就绪副本', '预热 / 探针 ms', '时间'], record.actions.filter(a => selected.has(a.pool)).map((a) => [
-    a.pool + ' / ' + a.scaling_id, a.action, a.reason, [a.instance_state, a.instance_failure].filter(Boolean).join(' / '), `${date(a.window?.window_start)} / ${a.window?.ready_replicas ?? '—'}`,
+    fleetButton(`${a.pool} / ${a.scaling_id}`, () => showScalingAction(a, true)), scalingLabels[a.action] ?? a.action,
+    scalingReasons[a.reason] ?? a.reason, [a.instance_state, a.instance_failure].filter(Boolean).join(' / '), `${date(a.window?.window_start)} / ${a.window?.ready_replicas ?? '—'}`,
     (a.warmup_ms ?? '—') + ' / ' + (a.probe_ms ?? '—'), date(a.created_at),
   ]));
+  if (scalingAction) showScalingAction(record.actions.find(action => selected.has(action.pool) &&
+    action.pool === scalingAction.pool && action.scaling_id === scalingAction.scaling_id));
   options('sampling-pool', pools.map(p => [p.pool, p.pool]));
   if (!value('sampling-pool') && pools.length) byId('sampling-pool').value = pools[0].pool;
   renderSampling();
@@ -426,6 +434,52 @@ function renderCapacity() {
     e.evaluation_id, e.task + ' / ' + e.transfer_domain, e.samples, [e.primary_score_bps, e.alternate_score_bps, e.minimum_score_bps].join(' / '),
     e.revoked_at ? '已撤销' : '已生效', evaluationAction(e),
   ]));
+}
+
+const scalingLabels = {expand: '扩容', drain: '缩容排空', backoff: '退避'};
+const scalingReasons = {'minimum-replicas': '补足最少副本', 'replica-limit': '副本超出新上限', 'idle-windows': '连续空闲窗口',
+  'consecutive-overload': '连续窗口负载超限', 'no-compatible-node-capacity': '暂无符合要求的节点容量',
+  'replica-start-failed': '上次部署失败', 'node-unavailable-or-removed': '节点不可用或已移出候选范围'};
+
+function loadScalingPolicy() {
+  scalingPolicy = capacityView?.pools.find(pool => pool.pool === value('scaling-policy-pool'));
+  for (const side of ['min', 'max']) {
+    const field = byId(`scaling-policy-${side}`);
+    field.value = scalingPolicy?.[`${side}_replicas`] ?? '';
+    field.max = scalingPolicy?.nodes.length ?? '';
+    field.disabled = !scalingPolicy;
+  }
+  byId('scaling-policy').querySelector('button').disabled = !scalingPolicy;
+  set('scaling-policy-revision', scalingPolicy ? `当前修订 ${scalingPolicy.revision} · ${scalingPolicy.nodes.length} 个候选节点` : '');
+}
+
+function showScalingAction(action, focus = false) {
+  scalingAction = action;
+  const panel = byId('scaling-action-detail');
+  panel.hidden = !action;
+  if (!action) return;
+  const sample = action.window;
+  const previous = action.instance_id ? fleetButton('打开该实例', async () => {
+    const item = await json('/api/instances/' + encodeURIComponent(action.instance_id));
+    await overview();
+    showTab('overview');
+    instanceDetails(item, true);
+  }) : undefined;
+  const timing = value => value == null ? '暂无记录' : `${value} ms`;
+  const title = document.createElement('h3');
+  title.textContent = `${action.pool} · ${scalingLabels[action.action] ?? action.action} #${action.scaling_id}`;
+  panel.replaceChildren(title, facts([
+    ['决策编号', action.scaling_id], ['触发原因', scalingReasons[action.reason] ?? action.reason], ['决策时间', date(action.created_at)],
+    ['资源池修订', action.pool_revision], ['当时的副本范围', `${action.min_replicas}–${action.max_replicas}`],
+    ['采样时刻', date(sample.window_start)], ['触发时就绪 / 预热', `${sample.ready_replicas} / ${sample.warming_replicas}`],
+    ['当时排队 / 执行中', `${sample.pending} / ${sample.active}`],
+    ['当时首字目标 / 实测', `${timing(sample.target_ttft_ms)} / ${timing(sample.observed_ttft_ms)}`],
+    ['变更实例', action.instance_id || '本次未分配实例'], ['节点', action.instance_node],
+    ['实例当前状态', [action.instance_state, action.instance_failure].filter(Boolean).join(' / ') || '—'],
+    ['实例创建时间', date(action.instance_created_at)], ['最近就绪时间', date(action.instance_ready_at)],
+    ['预热 / 探针', `${timing(action.warmup_ms)} / ${timing(action.probe_ms)}`], ['实况', previous],
+  ]));
+  if (focus) panel.focus();
 }
 
 function profileToggle(profile) {
@@ -659,6 +713,8 @@ function resetSession() {
   packs = [];
   instances = [];
   selectedInstance = undefined;
+  scalingPolicy = undefined;
+  scalingAction = undefined;
   pendingBatch = undefined;
   pendingRoute = undefined;
   displayedRoute = undefined;
@@ -695,6 +751,8 @@ function resetSession() {
   for (const id of ['plan-pool', 'capacity-outstanding', 'capacity-pools', 'capacity-classes', 'capacity-profiles', 'capacity-reservations',
     'capacity-actions', 'capacity-windows', 'capacity-fair', 'capacity-evaluations', 'plan-meta', 'plan-result', 'plan-actions']) byId(id).replaceChildren();
   for (const id of ['capacity-reservation', 'infer-reservation-receipt', 'export-plan', 'legacy-adopt', 'legacy-result']) byId(id).hidden = true;
+  for (const id of ['scaling-policy', 'scaling-action-detail']) byId(id).hidden = true;
+  for (const id of ['scaling-policy-pool', 'scaling-policy-revision', 'scaling-action-detail']) byId(id).replaceChildren();
   set('capacity-reservation', '');
   set('infer-reservation-receipt', '');
   set('legacy-result', '');
@@ -734,6 +792,18 @@ eventAction('connect', 'submit', async () => {
 eventAction('reload', 'click', overview);
 eventAction('refresh-metrics', 'click', metrics);
 eventAction('capacity-refresh', 'click', capacity);
+byId('scaling-policy-pool').addEventListener('change', loadScalingPolicy);
+eventAction('scaling-policy', 'submit', async () => {
+  if (!scalingPolicy) return;
+  const minimum = Number(value('scaling-policy-min'));
+  const maximum = Number(value('scaling-policy-max'));
+  if (minimum > maximum) throw new Error('最少副本须小于或等于最多副本');
+  const saved = await json('/api/capacity/pools/' + encodeURIComponent(scalingPolicy.pool), {
+    ...scalingPolicy, min_replicas: minimum, max_replicas: maximum,
+  });
+  await capacity();
+  notice(`${saved.pool} 的副本范围 ${saved.min_replicas}–${saved.max_replicas} 已保存 · 修订 ${saved.revision}`);
+});
 byId('capacity-filters').addEventListener('change', renderCapacity);
 byId('capacity-filters').addEventListener('reset', () => queueMicrotask(renderCapacity));
 eventAction('capacity-filters', 'submit', renderCapacity);

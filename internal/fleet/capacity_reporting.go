@@ -138,8 +138,10 @@ func (s *Store) readScalingWindows(ctx context.Context, where string, args ...an
 
 func (s *Store) capacityActions(ctx context.Context, tenant string) ([]ScalingAction, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT a.sequence,a.pool,a.revision,COALESCE(a.instance,''),a.action,a.reason,a.created_at,
-		i.probe_ms,TIMESTAMPDIFF(MICROSECOND,i.created_at,i.ready_at) DIV 1000,COALESCE(i.state,''),COALESCE(i.failure,''),a.snapshot
-		FROM scaling_actions a LEFT JOIN instances i ON (i.tenant,i.id)=(a.tenant,a.instance)
+		i.probe_ms,TIMESTAMPDIFF(MICROSECOND,i.created_at,i.ready_at) DIV 1000,COALESCE(i.state,''),COALESCE(i.failure,''),
+		COALESCE(i.node,''),i.created_at,i.ready_at,p.specification->>'$.min_replicas',p.specification->>'$.max_replicas',a.snapshot
+		FROM scaling_actions a JOIN capacity_pool_versions p ON (p.tenant,p.pool,p.revision)=(a.tenant,a.pool,a.revision)
+		LEFT JOIN instances i ON (i.tenant,i.id)=(a.tenant,a.instance)
 		WHERE a.tenant=? ORDER BY a.created_at DESC,a.pool,a.sequence DESC LIMIT 128`, tenant)
 	if err != nil {
 		return nil, err
@@ -150,7 +152,7 @@ func (s *Store) capacityActions(ctx context.Context, tenant string) ([]ScalingAc
 		var a ScalingAction
 		var raw []byte
 		if err := rows.Scan(&a.ID, &a.Pool, &a.Revision, &a.Instance, &a.Action, &a.Reason, &a.Time,
-			&a.ProbeMS, &a.WarmMS, &a.State, &a.Failure, &raw); err != nil {
+			&a.ProbeMS, &a.WarmMS, &a.State, &a.Failure, &a.Node, &a.Started, &a.ReadyAt, &a.Min, &a.Max, &raw); err != nil {
 			return nil, err
 		}
 		if err := json.Unmarshal(raw, &a.Window); err != nil {

@@ -120,7 +120,16 @@
         <form id="capacity-reservation-search" class="row"><label>预留 ID<input id="capacity-reservation-id" required pattern="[a-f0-9]{32}"></label><button class="secondary">查询详情</button></form>
         <section id="capacity-reservation" class="fact-panel" hidden tabindex="-1" aria-label="预留与实际计量"></section>
       </article>
-      <article><h2>扩缩容记录</h2><div id="capacity-actions" class="scroll"></div>
+      <article><h2>扩缩容记录</h2>
+        <form id="scaling-policy" class="row" hidden>
+          <label>配置资源池<select id="scaling-policy-pool" required></select></label>
+          <label>最少副本<input id="scaling-policy-min" type="number" min="0" required></label>
+          <label>最多副本<input id="scaling-policy-max" type="number" min="1" required></label>
+          <button type="submit" class="secondary">保存副本范围</button>
+        </form>
+        <p id="scaling-policy-revision" class="muted" role="status"></p>
+        <div id="capacity-actions" class="scroll"></div>
+        <section id="scaling-action-detail" class="fact-panel" aria-label="扩缩容决策详情" tabindex="-1" hidden></section>
         <section aria-labelledby="sampling-title">
           <h3 id="sampling-title">采样趋势</h3>
           <div class="row"><label>采样资源池<select id="sampling-pool"></select></label>

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
@@ -108,4 +109,79 @@ func TestMySQLNodeWorkbench(t *testing.T) {
 		t.Fatalf("node browser: %v\n%s", err, output)
 	}
 	t.Log(string(output))
+
+	scalingAdmin := fleet.Identity{Tenant: "scaling-workbench", Actor: "fleet-admin", Role: "admin"}
+	scalingCredential, err := store.Provision(ctx, scalingAdmin, time.Hour)
+	check(err)
+	scalingPack, err := store.RegisterPack(ctx, scalingAdmin, manifest)
+	check(err)
+	var scalingNodes []fleet.Identity
+	for _, name := range []string{"replica-a", "replica-b"} {
+		_, err := store.ConfigureNode(ctx, scalingAdmin, name, "http://127.0.0.1:8383", 0)
+		check(err)
+		scalingNodes = append(scalingNodes, fleet.Identity{Tenant: scalingAdmin.Tenant, Actor: name, Role: "node"})
+	}
+	hardware := fleet.Hardware{Engine: "fixture-llama", Device: "Fixture CPU", RAM: 1 << 30, Disk: 2 << 30}
+	for _, node := range scalingNodes {
+		check(store.Heartbeat(ctx, node, 1, session, hardware))
+	}
+	_, err = store.PutPool(ctx, scalingAdmin, fleet.CapacityPool{Name: "replicas", Pack: scalingPack.Digest, Engine: hardware.Engine,
+		Domain: "local", Nodes: []string{"replica-a", "replica-b"}, AllowCPU: true, Max: 1, WindowMS: 1000,
+		CooldownMS: 2000, MaxContext: 2048, Tariff: fleet.Tariff{Revision: 1}})
+	check(err)
+	now := time.Now()
+	mux := http.NewServeMux()
+	mux.Handle("/", New(store, nil, nil).Handler())
+	mux.HandleFunc("POST /fixture/scaling-tick", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+scalingCredential.Token {
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		now = now.Add(2100 * time.Millisecond)
+		for _, node := range scalingNodes {
+			err := reportScalingNode(r.Context(), store, node, session, hardware)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+		}
+		if err := store.ReconcilePools(r.Context(), now); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	scalingServer := httptest.NewServer(mux)
+	defer scalingServer.Close()
+	command = exec.CommandContext(ctx, "node", "../../scripts/scaling-browser.cjs")
+	command.Env = append(os.Environ(), "FLEET_NODES_ORIGIN="+scalingServer.URL, "FLEET_NODES_ADMIN="+scalingCredential.Token)
+	output, err = command.CombinedOutput()
+	if err != nil {
+		t.Fatalf("scaling browser: %v\n%s", err, output)
+	}
+	t.Log(string(output))
+}
+
+func reportScalingNode(ctx context.Context, store *fleet.Store, node fleet.Identity, session string, hardware fleet.Hardware) error {
+	if err := store.Heartbeat(ctx, node, 1, session, hardware); err != nil {
+		return err
+	}
+	instance, err := store.NextNodeAction(ctx, node, 1, session)
+	if err != nil || instance.ID == "" {
+		return err
+	}
+	report := fleet.PhaseReport{Epoch: 1, Session: session, From: instance.State}
+	if instance.State == "evicting" {
+		report.To = "evicted"
+		return store.Report(ctx, node, instance.ID, report)
+	}
+	if instance.State == "fetching" {
+		report.To, report.Fetched = "loading", 27
+		if err := store.Report(ctx, node, instance.ID, report); err != nil {
+			return err
+		}
+	}
+	probe := 5
+	return store.Report(ctx, node, instance.ID, fleet.PhaseReport{Epoch: 1, Session: session, From: "loading", To: "ready",
+		Engine: hardware.Engine, ProbeMS: &probe})
 }

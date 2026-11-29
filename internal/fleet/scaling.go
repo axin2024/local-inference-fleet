@@ -32,6 +32,11 @@ type ScalingAction struct {
 	WarmMS   *int64        `json:"warmup_ms"`
 	State    string        `json:"instance_state,omitempty"`
 	Failure  string        `json:"instance_failure,omitempty"`
+	Node     string        `json:"instance_node,omitempty"`
+	Started  *time.Time    `json:"instance_created_at,omitempty"`
+	ReadyAt  *time.Time    `json:"instance_ready_at,omitempty"`
+	Min      int           `json:"min_replicas"`
+	Max      int           `json:"max_replicas"`
 	Window   ScalingWindow `json:"window"`
 }
 
@@ -224,11 +229,15 @@ func scalePool(ctx context.Context, tx *sql.Tx, tenant string, p CapacityPool, s
 	if state.next != nil && now.Before(*state.next) {
 		return "", "", "", nil
 	}
-	if w.Ready+w.Warming > p.Max || (state.idle >= 2 && w.Ready > p.Min && w.Warming == 0) {
+	overLimit := w.Ready+w.Warming > p.Max
+	if overLimit || (state.idle >= 2 && w.Ready > p.Min && w.Warming == 0) {
 		for _, r := range replicas {
 			if r.state == "ready" && r.active == 0 {
 				if _, err := tx.ExecContext(ctx, `UPDATE instances SET state='draining' WHERE tenant=? AND id=?`, tenant, r.id); err != nil {
 					return "", "", "", err
+				}
+				if overLimit {
+					return "drain", "replica-limit", r.id, nil
 				}
 				return "drain", "idle-windows", r.id, nil
 			}
