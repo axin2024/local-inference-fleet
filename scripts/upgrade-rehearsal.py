@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 import threading
+import time
 import urllib.error
 
 from rehearsal import check, close_process, fetch, loopback, wait_until
@@ -23,6 +24,13 @@ class ReplayEngine(BaseHTTPRequestHandler):
             self.send_error(400)
             return
         self.server.invocations += 1
+        message = json.loads(body)["messages"][0]["content"]
+        if message == "Reject this fixture request":
+            self.send_error(503)
+            return
+        if message == "Hold the fixture slot":
+            self.server.release_slot.wait(45)
+            return
         result = json.dumps({"choices": [{"message": {"content": "4"}}],
                              "usage": {"prompt_tokens": 9, "completion_tokens": 1}}).encode()
         self.send_response(200)
@@ -91,8 +99,11 @@ def run(args):
 
     engine = ThreadingHTTPServer(("127.0.0.1", 0), ReplayEngine)
     engine.invocations = 0
+    engine.release_slot = threading.Event()
     thread = threading.Thread(target=engine.serve_forever, daemon=True)
     thread.start()
+    stop_heartbeat = threading.Event()
+    heartbeat_thread = None
     try:
         previous_version = cli(legacy, "version").decode()
         version = re.fullmatch(r"v1\.(0|1)\.0 \([0-9a-f]{40}\)", previous_version)
@@ -116,8 +127,11 @@ def run(args):
         api(old_origin, "/api/nodes/node-old", admin, {"endpoint": f"http://127.0.0.1:{engine.server_port}", "expected_epoch": 0})
         session = "1" * 32
         identity = {"epoch": 1, "session": session}
-        api(old_origin, "/api/node/heartbeat", node, identity | {"hardware": {"engine": "fixture-engine", "device": "fixture CPU",
-                                                                            "ram_bytes": 1 << 30, "disk_free_bytes": 2 << 30}})
+        def heartbeat(origin):
+            api(origin, "/api/node/heartbeat", node, identity | {"hardware": {"engine": "fixture-engine", "device": "fixture CPU",
+                "ram_bytes": 1 << 30, "disk_free_bytes": 2 << 30}})
+
+        heartbeat(old_origin)
         item = api(old_origin, "/api/instances", admin, {"node": "node-old", "node_epoch": 1, "pack": pack, "allow_cpu": True})
         work = api(old_origin, "/api/node/actions", node, identity)
         check(work["id"] == item["id"] and work["state"] == "fetching", "previous node did not claim deployment")
@@ -168,8 +182,12 @@ def run(args):
         check(pool["max_replicas"] == pool["min_replicas"] == 1 and candidate["verified_instances"] == [item["id"]],
               "fixed pool did not reuse the verified legacy instance")
         api(origin, "/api/capacity/classes/standard", admin, {"service_class_rev": 0, "enabled": True,
-            "priority": "interactive", "max_queue_ms": 3000, "target_ttft_ms": 1000, "input_budget": 4096,
+            "priority": "interactive", "max_queue_ms": 20000, "target_ttft_ms": 1000, "input_budget": 4096,
             "output_budget": 256, "transfer_domain": "local", "applications": ["app"], "pools": [pool["pool"]], "fallbacks": []})
+        browser_script = os.getenv("FLEET_TEST_BROWSER_SCRIPT")
+        prior_windows = []
+        if browser_script:
+            prior_windows = wait_until("scaling sample before controller shutdown", lambda: api(origin, "/api/capacity", admin)["windows"], 20)
         start = datetime.now(timezone.utc)
         reservation = api(origin, "/inference/reservations", app, {"service_class": "standard", "model": "upgrade-fixture",
             "input_tokens": 128, "max_output_tokens": 8, "deadline": (start + timedelta(seconds=35)).isoformat(),
@@ -181,6 +199,7 @@ def run(args):
         cancelled = api(recovered_origin, reservation_path + "/cancel", app, {})
         check(cancelled["state"] == "cancelled" and not cancelled.get("usage"), "queued cancellation should release with no usage")
         verify(recovered_origin)
+        heartbeat(recovered_origin)
         close_process(recovered_control)
         backup = root / "fleet.sql"
         with backup.open("wb") as sql_dump:
@@ -192,7 +211,24 @@ def run(args):
         shutil.copytree(registry, restored_registry)
         copied = restored_registry / pack / "model.gguf"
         check(copied.read_bytes() == weight, "restored registry hash changed")
+        if browser_script:
+            # A stopped controller leaves committed samples without filling the outage with zeros.
+            time.sleep(pool["window_ms"] * 3 / 1000)
         _, restored_origin = serve(current, restored_registry, restore_dsn)
+        if browser_script:
+            heartbeat(restored_origin)
+            heartbeat_errors = []
+
+            def keep_node_ready():
+                while not stop_heartbeat.wait(3):
+                    try:
+                        heartbeat(restored_origin)
+                    except OSError as error:
+                        heartbeat_errors.append(str(error))
+                        return
+
+            heartbeat_thread = threading.Thread(target=keep_node_ready, daemon=True)
+            heartbeat_thread.start()
         verify(restored_origin)
         check(api(restored_origin, reservation_path, app) == cancelled, "restored reservation receipt differs from original")
         plan = api(restored_origin, "/api/capacity/plan", admin, {"pool": pool["pool"], "fixed_replicas": 1, "elastic_maximum": 1,
@@ -209,17 +245,54 @@ def run(args):
                   "restored_model_sha256": hashlib.sha256(weight).hexdigest(), "restored_requests": int(count),
                   "restored_attempts": int(attempts), "dispatch_count": engine.invocations, "backend": "local recorded HTTP fixture",
                   "preflight": preview, "recovered_reservation": cancelled, "replay_trace_sha256": plan["trace_sha256"]}
-        browser_script = os.getenv("FLEET_TEST_BROWSER_SCRIPT")
         if browser_script:
-            browser_result = subprocess.run(["node", browser_script], capture_output=True, text=True, check=True, timeout=80,
+            wait_until("scaling sample after controller restart", lambda: any(
+                row["window_start"] > prior_windows[0]["window_start"] for row in api(restored_origin, "/api/capacity", admin)["windows"]), 20)
+            profiles = []
+            for device, samples, cold, warm in (("Fixture CPU A", 3, 500, 45), ("Fixture CPU B", 5, 800, 85)):
+                profile = api(restored_origin, "/api/capacity/profiles", admin, {"pack": pack, "engine": "fixture-engine",
+                    "device": device, "source": "measured", "slots": 1, "samples": samples, "cold_ms": cold, "warm_ms": warm,
+                    "prefill_tokens_per_second": 300, "decode_tokens_per_second": 72, "fixture_digest": hashlib.sha256(device.encode()).hexdigest(),
+                    "measured_at": start.isoformat()})
+                profiles.append(profile["profile_id"])
+            work = api(restored_origin, "/api/node/actions", node, identity)
+            if work and work.get("id") == item["id"] and work.get("state") == "fetching":
+                api(restored_origin, path, node, phase | {"from": "fetching", "to": "loading", "fetched_bytes": len(weight)})
+                api(restored_origin, path, node, phase | {"from": "loading", "to": "ready", "probe_ms": 5, "engine_ref": "fixture-engine"})
+            canary_source = root / "canary-package"
+            canary_source.mkdir()
+            canary_weight = weight + b" canary"
+            (canary_source / "model.gguf").write_bytes(canary_weight)
+            (canary_source / "manifest.json").write_bytes(cli(current, "manifest", "-dir", canary_source, "-model", "upgrade-fixture",
+                "-version", "candidate", "-license", "Apache-2.0", "-quantization", "replay", "-cpu-allowed", "-context", 256,
+                "-ram", 128 << 20, "-kv-per-token", 1024, "-probe-prompt", "say 4", "-probe-expect", "4"))
+            canary_pack = json.loads(cli(current, "import", "-dir", canary_source, "-registry", restored_registry, "-accept-license", "Apache-2.0",
+                extra={"FLEET_TOKEN": admin, "FLEET_MYSQL_DSN": restore_dsn}))["pack"]["digest"]
+            canary_instance = api(restored_origin, "/api/instances", admin,
+                {"node": "node-old", "node_epoch": 1, "pack": canary_pack, "allow_cpu": True})
+            work = api(restored_origin, "/api/node/actions", node, identity)
+            check(work["id"] == canary_instance["id"] and work["state"] == "fetching", f"node did not claim canary: {work}")
+            canary_path = "/api/node/instances/" + canary_instance["id"]
+            api(restored_origin, canary_path, node, phase | {"from": "fetching", "to": "loading", "fetched_bytes": len(canary_weight)})
+            api(restored_origin, canary_path, node, phase | {"from": "loading", "to": "ready", "probe_ms": 11, "engine_ref": "fixture-engine"})
+            browser_result = subprocess.run(["node", browser_script], capture_output=True, text=True, timeout=110,
                 env=os.environ | {"FLEET_BROWSER_ORIGIN": restored_origin, "FLEET_BROWSER_ADMIN": admin, "FLEET_BROWSER_APP": app,
                     "FLEET_BROWSER_POOL": pool["pool"], "FLEET_BROWSER_FROM": start.isoformat(),
-                    "FLEET_BROWSER_UNTIL": (start + timedelta(minutes=1)).isoformat(), "FLEET_BROWSER_RESERVATION": reservation_path.rsplit("/", 1)[1]})
+                    "FLEET_BROWSER_UNTIL": (start + timedelta(minutes=1)).isoformat(), "FLEET_BROWSER_RESERVATION": reservation_path.rsplit("/", 1)[1],
+                    "FLEET_BROWSER_PROFILES": json.dumps(profiles), "FLEET_BROWSER_REQUEST": request_id, "FLEET_BROWSER_INSTANCE": item["id"],
+                    "FLEET_BROWSER_BASE_PACK": pack, "FLEET_BROWSER_CANARY_PACK": canary_pack, "FLEET_BROWSER_CANARY_INSTANCE": canary_instance["id"]})
+            check(browser_result.returncode == 0, browser_result.stderr)
+            check(not heartbeat_errors, f"fixture node heartbeat failed: {heartbeat_errors}")
             result["browser"] = json.loads(browser_result.stdout)
+            result["browser"]["additional_dispatch_count"] = engine.invocations - result["dispatch_count"]
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
         print(json.dumps(result, indent=2))
     finally:
+        stop_heartbeat.set()
+        if heartbeat_thread:
+            heartbeat_thread.join(timeout=3)
+        engine.release_slot.set()
         for service in reversed(services):
             close_process(service)
         engine.shutdown()

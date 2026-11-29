@@ -19,9 +19,14 @@ let requestPage = new URLSearchParams();
 let requestBefore;
 let pendingBatch;
 let pendingRoute;
+let displayedRoute;
 let lastBatch;
 let batchRetries = new Map();
 let capacityView;
+let capacityFair = [];
+let selectedInstance;
+let instances = [];
+const profileSelection = new Set();
 let lastPlan;
 let legacyPreview;
 
@@ -102,12 +107,61 @@ function summaries(id, entries) {
   }
 }
 
-function options(id, items) {
+function options(id, items, placeholder = '请选择') {
   const select = byId(id);
   const old = select.value;
-  select.replaceChildren(new Option('请选择', ''));
+  select.replaceChildren(new Option(placeholder, ''));
   for (const [label, identifier] of items) select.append(new Option(label, identifier));
   if (items.some(([, identifier]) => old === identifier)) select.value = old;
+}
+
+function fleetButton(label, action) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'secondary';
+  button.textContent = label;
+  button.addEventListener('click', () => handle(action));
+  return button;
+}
+
+function facts(pairs) {
+  const result = document.createElement('dl');
+  result.className = 'facts';
+  for (const [label, input] of pairs) {
+    const term = document.createElement('dt');
+    const detail = document.createElement('dd');
+    term.textContent = label;
+    if (input instanceof Node) detail.append(input);
+    else detail.textContent = input ?? '—';
+    result.append(term, detail);
+  }
+  return result;
+}
+
+function instanceDetails(item, focus = false) {
+  selectedInstance = item?.id;
+  byId('instance-detail').hidden = !item;
+  if (!item) return;
+  const pack = packs.find(pack => pack.digest === item.pack);
+  set('instance-title', item.id);
+  const scope = nodes.find(node => node.id === item.node);
+  const eligibility = item.state !== 'ready' ? '实例未就绪' : !scope?.available ? '节点心跳不可用' :
+    item.used_slots >= item.slots ? '暂无空闲槽位' : '就绪，有空闲槽位';
+  const link = pack ? fleetButton('查看此模型的路由', async () => {
+    byId('route-model').value = pack.manifest.model;
+    showTab('release');
+    await loadRoute();
+    byId('route-detail').focus();
+  }) : undefined;
+  const values = [
+    ['节点', item.node], ['最近心跳', date(scope?.last_heartbeat)], ['实例状态', item.state], ['调度条件', eligibility],
+    ['探针耗时', item.probe_ms == null ? '暂无探针结果' : `${item.probe_ms} ms`],
+    ['模型版本', pack?.manifest.version], ['模型包摘要', item.pack], ['执行方式', item.execution],
+    ['复用 / 拉取', `${bytes(item.reused_bytes)} / ${bytes(item.fetched_bytes)}`], ['失败原因', item.failure ? deploymentFailure(item) : '—'],
+  ];
+  if (link) values.push(['路由', link]);
+  byId('instance-facts').replaceWith(Object.assign(facts(values), {id: 'instance-facts'}));
+  if (focus) byId('instance-title').focus();
 }
 
 function drainButton(item) {
@@ -130,7 +184,7 @@ async function overview() {
   ]);
   nodes = list(nodeResult);
   packs = list(packResult);
-  const instances = list(instanceResult);
+  instances = list(instanceResult);
   const ready = instances.filter((item) => item.state === 'ready');
   set('online', nodes.filter((item) => item.available).length);
   set('ready', ready.length);
@@ -141,9 +195,10 @@ async function overview() {
     bytes(item.ram_bytes), bytes(item.vram_bytes), bytes(item.disk_free_bytes) + ' / ' + bytes(item.disk_budget_bytes), date(item.last_heartbeat),
   ]));
   table('instances', ['实例', '节点', '状态', '执行', '槽位', '探针 ms', '复用 / 下载', '操作'], instances.map((item) => [
-    item.id, item.node, item.failure ? item.state + ' / ' + deploymentFailure(item) : item.state, item.execution,
+    fleetButton(item.id, () => instanceDetails(item, true)), item.node, item.failure ? item.state + ' / ' + deploymentFailure(item) : item.state, item.execution,
     item.used_slots + ' / ' + item.slots, item.probe_ms, bytes(item.reused_bytes) + ' / ' + bytes(item.fetched_bytes), drainButton(item),
   ]));
+  if (selectedInstance) instanceDetails(instances.find(item => item.id === selectedInstance));
   summaries('packs', packs.map(({ manifest, digest }) => [
     [manifest.model, manifest.version, manifest.quantization].join(' · '),
     manifest.license + ' · ' + digest,
@@ -172,40 +227,150 @@ async function metrics() {
 async function capacity() {
   const [record, fair] = await Promise.all([json('/api/capacity'), json('/api/capacity/fair-windows')]);
   capacityView = record;
+  capacityFair = fair;
   set('capacity-outstanding', '未释放的预留 ' + record.outstanding_reservations);
   options('plan-pool', record.pools.map((p) => [p.pool + ' / ' + p.model, p.pool]));
-  table('capacity-pools', ['池 / 修订', '模型', '当前副本范围', '每副本槽位', '引擎', '传输域'], record.pools.map((p) => [
-    p.pool + ' / ' + p.revision, p.model, p.min_replicas + '–' + p.max_replicas, p.slots_per_replica, p.engine, p.transfer_domain,
-  ]));
-  table('capacity-classes', ['等级 / 修订', '状态', '优先级', '队列 / 首字目标 ms', '预留预算（输入 / 输出）', '应用', '允许替代'], record.service_classes.map((c) => [
-    c.service_class + ' / ' + c.service_class_rev, c.enabled ? '启用' : '关闭', c.priority,
-    c.max_queue_ms + ' / ' + c.target_ttft_ms, c.input_budget + ' / ' + c.output_budget, c.applications.join(', '), c.fallbacks.join(', '),
-  ]));
-  table('capacity-profiles', ['画像', '量化 / 引擎', '设备', '来源', '槽位 / 样本', '冷启动 / 热启动 ms', '预填充 / 解码 Token/s', '样本时间'], record.profiles.map((p) => [
-    p.profile_id, p.quantization + ' / ' + p.engine, p.device, p.source === 'measured' ? '实测' : '估算', p.slots + ' / ' + p.samples,
-    (p.cold_ms ?? '—') + ' / ' + (p.warm_ms ?? '—'), (p.prefill_tokens_per_second ?? '—') + ' / ' + (p.decode_tokens_per_second ?? '—'), date(p.measured_at),
-  ]));
-  table('capacity-reservations', ['预留', '等级', '模型 / 池', '状态', '原因', '预留输入 / 输出', '释放时间'], record.recent_reservations.map((r) => [
-    r.reservation_id, r.service_class, r.model + ' / ' + (r.actual_pool ?? r.pool), r.state, r.queue_reason,
-    r.input_tokens + ' / ' + r.max_output_tokens, date(r.released_at),
-  ]));
-  table('capacity-actions', ['池 / 决策', '操作', '原因', '实例状态', '预热 / 探针 ms', '时间'], record.actions.map((a) => [
-    a.pool + ' / ' + a.scaling_id, a.action, a.reason, [a.instance_state, a.instance_failure].filter(Boolean).join(' / '),
-    (a.warmup_ms ?? '—') + ' / ' + (a.probe_ms ?? '—'), date(a.created_at),
-  ]));
-  table('capacity-windows', ['采样时间', '资源池', '就绪 / 预热', '排队 / 执行', '观测首字 / 目标 ms'], record.windows.map((w) => [
-    date(w.window_start), w.pool, w.ready_replicas + ' / ' + w.warming_replicas, w.pending + ' / ' + w.active,
-    (w.observed_ttft_ms ?? '—') + ' / ' + (w.target_ttft_ms ?? '—'),
-  ]));
-  table('capacity-fair', ['调度组', '窗口', '权重', '获准请求'], fair.map((w) => [w.group, w.window_sequence, w.weight, w.admitted]));
-  table('capacity-evaluations', ['评估', '任务 / 域', '样本', '主 / 替代 / 门槛（基点）', '状态', '操作'], record.evaluations.map((e) => [
-    e.evaluation_id, e.task + ' / ' + e.transfer_domain, e.samples, [e.primary_score_bps, e.alternate_score_bps, e.minimum_score_bps].join(' / '),
-    e.revoked_at ? '已撤销' : '已生效', evaluationAction(e),
-  ]));
+  options('capacity-filter-pool', record.pools.map(p => [p.pool, p.pool]), '全部资源池');
+  options('capacity-filter-class', record.service_classes.map(c => [c.service_class, c.service_class]), '全部服务等级');
+  options('capacity-filter-model', [...new Set(record.pools.map(p => p.model))].map(model => [model, model]), '全部模型');
+  options('capacity-filter-node', [...new Set(record.pools.flatMap(p => p.nodes || []))].map(node => [node, node]), '全部指定节点');
+  renderCapacity();
   const admin = identity.role === 'admin';
   for (const option of byId('capacity-type').options) option.disabled = !admin && option.value !== 'profiles';
   if (!admin) byId('capacity-type').value = 'profiles';
   updateConfigType();
+}
+
+const queueReasons = {'token-or-queue-budget': '预留 Token 或队列预算不足', 'primary-queue': '等待主资源池准入', 'primary-ready': '由主资源池接单',
+  'approved-primary-queue-timeout': '主资源池等待到期，已使用获准替代', 'cancelled-before-dispatch': '分配前已取消', 'deadline-before-input': '提交输入前已到期'};
+const queueReason = reason => queueReasons[reason] || reason || '暂无原因';
+
+function renderCapacity() {
+  if (!capacityView) return;
+  const record = capacityView;
+  const pool = value('capacity-filter-pool');
+  const service = value('capacity-filter-class');
+  const model = value('capacity-filter-model');
+  const node = value('capacity-filter-node');
+  const serviceClass = record.service_classes.find(c => c.service_class === service);
+  const pools = record.pools.filter(p => (!pool || p.pool === pool) && (!model || p.model === model) &&
+    (!node || p.nodes?.includes(node)) && (!serviceClass || serviceClass.pools?.includes(p.pool)));
+  const selected = new Set(pools.map(p => p.pool));
+  table('capacity-pools', ['池 / 修订', '模型', '当前副本范围', '每副本槽位', '引擎', '传输域'], pools.map((p) => [
+    p.pool + ' / ' + p.revision, p.model, p.min_replicas + '–' + p.max_replicas, p.slots_per_replica, p.engine, p.transfer_domain,
+  ]));
+  table('capacity-classes', ['等级 / 修订', '状态', '优先级', '队列 / 首字目标 ms', '预留预算（输入 / 输出）', '应用', '允许替代'], record.service_classes.filter(c =>
+    (!service || c.service_class === service) && (!(pool || model || node) || c.pools?.some(name => selected.has(name)))).map((c) => [
+    c.service_class + ' / ' + c.service_class_rev, c.enabled ? '启用' : '关闭', c.priority,
+    c.max_queue_ms + ' / ' + c.target_ttft_ms, c.input_budget + ' / ' + c.output_budget, list(c.applications).join(', '), list(c.fallbacks).join(', '),
+  ]));
+  const profiles = record.profiles.filter(p => !(pool || service || model || node) || pools.some(entry => entry.pack === p.pack && entry.engine === p.engine));
+  table('capacity-profiles', ['画像', '量化 / 引擎', '设备', '来源', '槽位 / 样本', '冷启动 / 热启动 ms', '预填充 / 解码 Token/s', '样本时间', '比较'], profiles.map((p) => [
+    p.profile_id, p.quantization + ' / ' + p.engine, p.device, p.source === 'measured' ? '实测' : '估算', p.slots + ' / ' + p.samples,
+    (p.cold_ms ?? '—') + ' / ' + (p.warm_ms ?? '—'), (p.prefill_tokens_per_second ?? '—') + ' / ' + (p.decode_tokens_per_second ?? '—'), date(p.measured_at),
+    profileToggle(p),
+  ]));
+  renderProfileComparison();
+  const reservations = record.recent_reservations.filter(r => (!model || r.model === model) && (!service || r.service_class === service) &&
+    (!(pool || node) || selected.has(r.pool) || selected.has(r.actual_pool)));
+  reservations.sort((first, second) => Number(!['queued', 'reserved', 'rejected'].includes(first.state)) - Number(!['queued', 'reserved', 'rejected'].includes(second.state)));
+  table('capacity-reservations', ['预留', '等级', '模型 / 池', '状态', '准入原因', '预留输入 / 输出', '释放时间'], reservations.map((r) => [
+    fleetButton(r.reservation_id, () => {
+      byId('capacity-reservation-id').value = r.reservation_id;
+      return showReservation(r.reservation_id, 'capacity-reservation');
+    }), r.service_class, r.model + ' / ' + (r.actual_pool ?? r.pool), r.state, queueReason(r.queue_reason),
+    r.input_tokens + ' / ' + r.max_output_tokens, date(r.released_at),
+  ]));
+  table('capacity-actions', ['池 / 决策', '操作', '原因', '实例状态', '触发窗口 / 就绪副本', '预热 / 探针 ms', '时间'], record.actions.filter(a => selected.has(a.pool)).map((a) => [
+    a.pool + ' / ' + a.scaling_id, a.action, a.reason, [a.instance_state, a.instance_failure].filter(Boolean).join(' / '), `${date(a.window?.window_start)} / ${a.window?.ready_replicas ?? '—'}`,
+    (a.warmup_ms ?? '—') + ' / ' + (a.probe_ms ?? '—'), date(a.created_at),
+  ]));
+  options('sampling-pool', pools.map(p => [p.pool, p.pool]));
+  if (!value('sampling-pool') && pools.length) byId('sampling-pool').value = pools[0].pool;
+  renderSampling();
+  table('capacity-fair', ['调度组', '窗口', '权重', '获准请求'], capacityFair.map((w) => [w.group, w.window_sequence, w.weight, w.admitted]));
+  table('capacity-evaluations', ['评估', '任务 / 域', '样本', '主 / 替代 / 门槛（基点）', '状态', '操作'], record.evaluations.map((e) => [
+    e.evaluation_id, e.task + ' / ' + e.transfer_domain, e.samples, [e.primary_score_bps, e.alternate_score_bps, e.minimum_score_bps].join(' / '),
+    e.revoked_at ? '已撤销' : '已生效', evaluationAction(e),
+  ]));
+}
+
+function profileToggle(profile) {
+  const element = document.createElement('input');
+  element.type = 'checkbox';
+  element.checked = profileSelection.has(profile.profile_id);
+  element.setAttribute('aria-label', `比较 ${profile.device} · ${profile.profile_id}`);
+  element.addEventListener('change', () => {
+    if (element.checked && profileSelection.size >= 2) {
+      element.checked = false;
+      notice('请选择同屏比较的两条画像。');
+      return;
+    }
+    if (element.checked) profileSelection.add(profile.profile_id);
+    else profileSelection.delete(profile.profile_id);
+    renderProfileComparison();
+  });
+  return element;
+}
+
+function renderProfileComparison() {
+  const values = capacityView.profiles.filter(p => profileSelection.has(p.profile_id));
+  byId('capacity-compare').hidden = !values.length;
+  table('capacity-compare', ['比较指标', ...values.map(p => p.device + ' · ' + p.profile_id)], [
+    ['模型包', ...values.map(p => p.pack)], ['样本数', ...values.map(p => p.samples)], ['冷启动 ms', ...values.map(p => p.cold_ms)],
+    ['热启动 ms', ...values.map(p => p.warm_ms)], ['预填充 Token/s', ...values.map(p => p.prefill_tokens_per_second)],
+    ['解码 Token/s', ...values.map(p => p.decode_tokens_per_second)], ['实测时间', ...values.map(p => date(p.measured_at))],
+  ]);
+}
+
+function renderSampling() {
+  if (!capacityView) return;
+  const pool = capacityView.pools.find(p => p.pool === value('sampling-pool'));
+  const nowViewed = capacityView.windows.filter(w => w.pool === pool?.pool).sort((a, b) => Date.parse(a.window_start) - Date.parse(b.window_start));
+  const metric = value('sampling-metric');
+  const format = metric === 'observed_ttft_ms' ? 'ms' : metric === 'pending' ? '请求' : '副本';
+  const chart = byId('sampling-chart');
+  const context = chart.getContext('2d');
+  context.clearRect(0, 0, chart.width, chart.height);
+  const usable = nowViewed.filter(w => w[metric] != null);
+  chart.hidden = !usable.length;
+  const gaps = new Set();
+  table('capacity-windows', ['采样时间', '资源池', '就绪 / 预热', '排队 / 执行', '观测首字 / 目标 ms'], nowViewed.map(w => [
+    date(w.window_start), w.pool, w.ready_replicas + ' / ' + w.warming_replicas, w.pending + ' / ' + w.active,
+    (w.observed_ttft_ms ?? '暂无采样') + ' / ' + (w.target_ttft_ms ?? '—'),
+  ]));
+  if (!nowViewed.length) { set('sampling-summary', '暂无采样'); return; }
+  const first = Date.parse(nowViewed[0].window_start);
+  const last = Date.parse(nowViewed.at(-1).window_start);
+  const max = Math.max(1, ...usable.map(w => w[metric]));
+  const range = Math.max(pool.window_ms, last - first);
+  context.strokeStyle = '#394c82';
+  context.fillStyle = '#394c82';
+  context.lineWidth = 2;
+  context.font = '14px system-ui';
+  context.fillText(`${max} ${format}`, 8, 25);
+  context.fillText('0', 8, 196);
+  let previous;
+  let priorWindow;
+  for (const item of nowViewed) {
+    const stamp = Date.parse(item.window_start);
+    const breakLine = priorWindow && (item.pool_revision !== priorWindow.pool_revision || item.pool_revision !== pool.revision ||
+      stamp - Date.parse(priorWindow.window_start) > pool.window_ms * 2);
+    if (breakLine || item[metric] == null) gaps.add(item.window_start);
+    priorWindow = item;
+    if (breakLine || item[metric] == null) previous = undefined;
+    if (item[metric] == null) continue;
+    const x = 62 + (chart.width - 78) * (stamp - first) / range;
+    const y = 193 - 171 * item[metric] / max;
+    context.beginPath();
+    if (previous) { context.moveTo(previous.x, previous.y); context.lineTo(x, y); context.stroke(); }
+    context.beginPath();
+    context.arc(x, y, 3, 0, 2 * Math.PI);
+    context.fill();
+    previous = {x, y};
+  }
+  set('sampling-summary', `观察窗 ${date(nowViewed[0].window_start)} 至 ${date(nowViewed.at(-1).window_start)} · 此指标最后采样 ${usable.length ? date(usable.at(-1).window_start) : '暂无采样'}` +
+    (gaps.size ? ` · 有 ${gaps.size} 处采样缺口或版本切换` : ''));
 }
 
 function evaluationAction(e) {
@@ -248,14 +413,45 @@ function loadCapacityConfig() {
 
 async function showReservation(id, target) {
   const record = await json('/inference/reservations/' + encodeURIComponent(id));
-  set(target, JSON.stringify(record, null, 2));
+  if (target === 'capacity-reservation') {
+    const admission = capacityView?.service_classes.find(service => service.service_class === record.service_class
+      && service.service_class_rev === record.service_class_rev);
+    const jump = record.pool ? fleetButton('定位所申请的资源池', () => {
+      byId('capacity-filters').reset();
+      byId('capacity-filter-pool').value = record.pool;
+      renderCapacity();
+      byId('capacity-filter-pool').focus();
+    }) : undefined;
+    const sampledUntil = record.released_at || new Date().toISOString();
+    const elapsed = Date.parse(sampledUntil) - Date.parse(record.created_at);
+    const usage = record.usage;
+    const usageFacts = usage ? [
+      ['实耗输入 / 输出 Token', `${usage.prompt_tokens ?? '—'} / ${usage.generated_tokens ?? '—'}`],
+      ['结算费用', usage.charge_micros == null ? '暂无结算金额' : `${usage.charge_micros} 微单位`],
+      ['计量来源', usage.usage_source], ['实际模型包', usage.actual_pack], ['费率修订', usage.tariff.revision],
+      ['结算时间', date(usage.settled_at)],
+    ] : [['计量', '暂无结算记录']];
+    byId(target).replaceChildren(facts([
+      ['预留编号', record.reservation_id], ['请求编号', record.request_id], ['模型', record.model],
+      ['申请资源池 / 修订', `${record.pool} / ${record.pool_revision}`], ['定位申请资源池', jump],
+      ['实际资源池 / 修订', record.actual_pool ? `${record.actual_pool} / ${record.actual_pool_revision}` : '尚未分配'],
+      ['服务等级 / 修订', `${record.service_class} / ${record.service_class_rev}`], ['状态', record.state],
+      ['准入限制', queueReason(record.queue_reason)], ['预留输入 / 输出 Token', `${record.input_tokens} / ${record.max_output_tokens}`],
+      ['服务等级队列上限', admission && `${admission.max_queue_ms} ms`],
+      ['服务等级输入 / 输出预算', admission && `${admission.input_budget} / ${admission.output_budget} Token`],
+      ['预留开始', date(record.created_at)], ['预留持续时间', Number.isFinite(elapsed) ? `${Math.max(0, elapsed).toLocaleString('zh-CN')} ms` : '—'],
+      ['主池等待期限', date(record.primary_queue_deadline)], ['最终期限', date(record.expires_at)], ['释放时间', date(record.released_at)],
+      ...usageFacts,
+    ].filter(([, value]) => value !== undefined)));
+  } else set(target, JSON.stringify(record, null, 2));
   byId(target).hidden = false;
+  if (target === 'capacity-reservation') byId(target).focus();
 }
 
 function renderPlan(plan) {
   lastPlan = plan;
   const measured = plan.samples.filter((sample) => sample.service_time_source === 'recorded-execution').length;
-  set('plan-meta', '历史样本 ' + plan.samples.length + ' · 复用实测服务时间 ' + measured + ' · ' + plan.trace_sha256);
+  set('plan-meta', '预测试算 · 历史样本 ' + plan.samples.length + ' · 复用实测服务时间 ' + measured + ' · ' + plan.trace_sha256);
   const policies = [['固定', plan.fixed], ['弹性', plan.elastic]];
   table('plan-result', ['策略', '就绪峰值 / 上限', '完成', '等待超时', '取消', '首字超目标', '首字 P95 ms'], policies.map(([label, r]) => [
     label, r.peak_ready_replicas + ' / ' + r.maximum_replicas, r.completed, r.queue_timeouts, r.cancelled, r.missed_ttft_slo, r.ttft_p95_ms,
@@ -328,8 +524,11 @@ function resetSession() {
   identity = undefined;
   nodes = [];
   packs = [];
+  instances = [];
+  selectedInstance = undefined;
   pendingBatch = undefined;
   pendingRoute = undefined;
+  displayedRoute = undefined;
   lastBatch = undefined;
   batchRetries.clear();
   timelineObject = '';
@@ -338,16 +537,22 @@ function resetSession() {
   requestBefore = undefined;
   inference = undefined;
   capacityView = undefined;
+  capacityFair = [];
+  profileSelection.clear();
   lastPlan = undefined;
   legacyPreview = undefined;
   byId('cancel').disabled = true;
   for (const id of ['nodes', 'instances', 'packs', 'requests', 'hardware', 'benchmarks', 'timeline-events', 'batch-results', 'result', 'result-meta', 'usage', 'usage-range']) {
     byId(id).replaceChildren();
   }
-  for (const id of ['route-output', 'request-receipt', 'timeline-older', 'batch-retry', 'requests-older']) {
+  for (const id of ['route-output', 'request-receipt', 'timeline-older', 'batch-retry', 'requests-older', 'instance-detail', 'sampling-chart', 'capacity-compare']) {
     byId(id).hidden = true;
-    if (id === 'route-output' || id === 'request-receipt') set(id, '');
   }
+  hideRollbackTarget();
+  for (const id of ['route-raw', 'route-summary', 'route-observation-summary', 'route-packs', 'request-receipt', 'instance-title', 'instance-facts', 'capacity-compare',
+    'sampling-summary', 'sampling-pool', 'capacity-filter-pool', 'capacity-filter-model', 'capacity-filter-class', 'capacity-filter-node']) set(id, '');
+  const canvas = byId('sampling-chart');
+  canvas.getContext('2d').clearRect(0, 0, canvas.width, canvas.height);
   for (const form of document.querySelectorAll('.tab form')) form.reset();
   for (const id of ['deploy-node', 'deploy-pack', 'batch-nodes', 'batch-pack']) byId(id).replaceChildren();
   for (const id of ['online', 'ready', 'slots', 'versions']) set(id, '—');
@@ -393,6 +598,10 @@ eventAction('connect', 'submit', async () => {
 eventAction('reload', 'click', overview);
 eventAction('refresh-metrics', 'click', metrics);
 eventAction('capacity-refresh', 'click', capacity);
+byId('capacity-filters').addEventListener('change', renderCapacity);
+byId('capacity-filters').addEventListener('reset', () => queueMicrotask(renderCapacity));
+eventAction('capacity-filters', 'submit', renderCapacity);
+for (const id of ['sampling-pool', 'sampling-metric']) byId(id).addEventListener('change', renderSampling);
 eventAction('capacity-reservation-search', 'submit', () => showReservation(value('capacity-reservation-id'), 'capacity-reservation'));
 eventAction('infer-inspect-reservation', 'submit', () => showReservation(value('infer-reservation-id'), 'infer-reservation-receipt'));
 byId('capacity-type').addEventListener('change', updateConfigType);
@@ -559,19 +768,105 @@ function routePath() {
   if (!value('route-model')) throw new Error('请输入模型标识');
   return '/api/routes/' + encodeURIComponent(value('route-model'));
 }
+function hideRollbackTarget() {
+  for (const id of ['route-target-summary', 'route-target-packs']) {
+    set(id, '');
+    byId(id).hidden = true;
+  }
+}
+
+function routePackRows(route) {
+  table('route-packs', ['模型版本', '配置流量', '就绪 / 已部署实例', '可用探针 ms', '回执完成 / 异常', '实例状态'], list(route.weights).map(weight => {
+    const model = packs.find(pack => pack.digest === weight.pack);
+    const matching = instances.filter(instance => instance.pack === weight.pack);
+    const ready = matching.filter(instance => instance.state === 'ready' && nodes.some(node => node.id === instance.node && node.available));
+    const view = matching.map(instance => fleetButton(instance.id + ' · ' + instance.state, () => {
+      showTab('overview');
+      instanceDetails(instance, true);
+    }));
+    const links = document.createElement('div');
+    links.className = 'row';
+    links.append(...view);
+    const counts = document.createElement('span');
+    counts.dataset.pack = weight.pack;
+    counts.textContent = '正在读取';
+    return [model?.manifest.version || weight.pack, `${weight.percent}%`, `${ready.length} / ${matching.length}`,
+      ready.map(instance => instance.probe_ms).filter(value => value != null).join(' / ') || '暂无就绪探针',
+      counts, links];
+  }));
+}
+
 function displayRoute(route) {
-  set('route-output', JSON.stringify(route, null, 2));
+  displayedRoute = route;
+  hideRollbackTarget();
+  set('route-raw', JSON.stringify(route, null, 2));
   byId('route-output').hidden = false;
   byId('route-revision').value = route.revision ?? 0;
   byId('weights').value = list(route.weights).map((item) => item.pack + ' ' + item.percent).join('\n');
+  set('route-summary', route.revision ? `${route.model} · 生效修订 ${route.revision} · ${date(route.created_at)}` +
+    (route.rollback_of ? ` · 回滚至修订 ${route.rollback_of} 的分流配置` : '') : '此模型暂无路由修订');
+  set('route-observation-summary', route.revision ? '正在读取请求回执' : '');
+  routePackRows(route);
 }
-eventAction('route-detail', 'click', async () => {
+
+async function loadRouteObservations(route) {
+  if (!route.revision) return;
+  const params = new URLSearchParams({ model: route.model });
+  let record;
   try {
-    displayRoute(await json(routePath()));
+    record = await json('/api/requests?' + params.toString());
+  } catch (error) {
+    if (displayedRoute === route) {
+      set('route-observation-summary', '请求回执暂不可读，请重新查看当前路由');
+      for (const node of byId('route-packs').querySelectorAll('[data-pack]')) node.textContent = '暂不可读';
+    }
+    if (error.name !== 'AbortError') throw error;
+    return;
+  }
+  if (displayedRoute !== route) return;
+  const observed = new Map();
+  for (const item of list(record.requests)) {
+    if (item.route_revision !== route.revision || item.requested_version || !item.ended_at) continue;
+    if (!observed.has(item.pack)) observed.set(item.pack, []);
+    observed.get(item.pack).push(item);
+  }
+  set('route-observation-summary', `基于此模型最近 ${record.requests.length} 条请求，统计当前修订的路由回执。异常含失败和部分返回。`);
+  for (const node of byId('route-packs').querySelectorAll('[data-pack]')) {
+    const records = list(observed.get(node.dataset.pack));
+    const completed = records.filter(item => item.state === 'completed').length;
+    const errors = records.filter(item => item.state === 'failed' || item.state === 'partial').length;
+    node.textContent = completed + errors ? `${completed} / ${errors}` : '暂无结果回执';
+  }
+}
+async function loadRoute() {
+  const path = routePath();
+  const model = value('route-model');
+  let route;
+  try {
+    route = await json(path);
   } catch (error) {
     if (error.status !== 404) throw error;
-    displayRoute({ revision: 0, weights: [] });
+    route = { revision: 0, weights: [] };
   }
+  if (model !== value('route-model')) return;
+  displayRoute(route);
+  await loadRouteObservations(route);
+}
+eventAction('route-detail', 'click', loadRoute);
+for (const id of ['route-model', 'rollback']) byId(id).addEventListener('input', hideRollbackTarget);
+eventAction('route-target', 'click', async () => {
+  const path = routePath();
+  const model = value('route-model');
+  const revision = value('rollback');
+  if (!/^[1-9][0-9]*$/.test(revision)) throw new Error('请输入回滚目标修订');
+  hideRollbackTarget();
+  const target = await json(path + '?revision=' + encodeURIComponent(revision));
+  if (model !== value('route-model') || revision !== value('rollback')) return;
+  set('route-target-summary', `${target.model} · 历史修订 ${target.revision} · ${date(target.created_at)}`);
+  table('route-target-packs', ['目标模型版本', '模型包摘要', '恢复流量'], list(target.weights).map(weight => [
+    packs.find(pack => pack.digest === weight.pack)?.manifest.version || '—', weight.pack, `${weight.percent}%`,
+  ]));
+  for (const id of ['route-target-summary', 'route-target-packs']) byId(id).hidden = false;
 });
 eventAction('route', 'submit', async () => {
   const body = { expected_revision: Number(value('route-revision')) };
@@ -594,6 +889,7 @@ eventAction('route', 'submit', async () => {
   pendingRoute = undefined;
   byId('rollback').value = '';
   notice(result.replayed ? '已查回原路由修订' : '新路由修订已发布');
+  await loadRouteObservations(result);
 });
 
 async function readStream(response) {

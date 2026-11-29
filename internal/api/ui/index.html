@@ -33,7 +33,9 @@
         <div><strong id="versions">—</strong><span>模型包</span></div>
       </div>
       <article><div class="heading"><h2>节点和算力</h2><button id="reload" type="button" class="secondary">刷新</button></div><div class="scroll" id="nodes"></div></article>
-      <article><h2>实例与部署状态</h2><div class="scroll" id="instances"></div></article>
+      <article><h2>实例与部署状态</h2><div class="scroll" id="instances"></div>
+        <section id="instance-detail" class="fact-panel" hidden><h3 id="instance-title" tabindex="-1">实例详情</h3><dl id="instance-facts" class="facts"></dl></section>
+      </article>
     </section>
     <section id="release" class="tab" hidden>
       <div class="split">
@@ -67,10 +69,15 @@
         <form id="route" class="stack">
           <div class="row"><label>模型<input id="route-model" required></label><label>当前修订<input id="route-revision" type="number" min="0" value="0" required></label><button id="route-detail" type="button" class="secondary">查看当前路由</button></div>
           <label>流量分配，每行填写摘要与比例<textarea id="weights" rows="4" placeholder="摘要 100"></textarea></label>
-          <label>历史修订（回滚时设置）<input id="rollback" type="number" min="1"></label>
+          <div class="row"><label>历史修订（回滚时设置）<input id="rollback" type="number" min="1"></label>
+            <button id="route-target" type="button" class="secondary">查看回滚目标</button></div>
+          <p id="route-target-summary" class="muted" role="status" hidden></p>
+          <div id="route-target-packs" class="scroll" hidden></div>
           <button>发布新修订</button>
         </form>
-        <pre id="route-output" hidden></pre>
+        <p id="route-summary" class="muted" role="status"></p>
+        <p id="route-observation-summary" class="muted" role="status"></p><div id="route-packs" class="scroll"></div>
+        <details id="route-output" hidden><summary>查看路由记录字段</summary><pre id="route-raw"></pre></details>
       </article>
     </section>
     <section id="inference" class="tab" hidden>
@@ -96,15 +103,31 @@
     <section id="capacity" class="tab" hidden>
       <article>
         <div class="heading"><h2>资源池与服务等级</h2><button id="capacity-refresh" type="button" class="secondary">刷新</button></div>
+        <form id="capacity-filters" class="row" aria-label="容量筛选">
+          <label>资源池<select id="capacity-filter-pool"></select></label>
+          <label>服务等级<select id="capacity-filter-class"></select></label>
+          <label>模型<select id="capacity-filter-model"></select></label>
+          <label>节点<select id="capacity-filter-node"></select></label>
+          <button type="reset" class="secondary">清除筛选</button>
+        </form>
         <p id="capacity-outstanding" class="muted"></p>
         <div id="capacity-pools" class="scroll"></div><div id="capacity-classes" class="scroll"></div>
       </article>
-      <article><h2>性能画像</h2><div id="capacity-profiles" class="scroll"></div></article>
+      <article><h2>性能画像</h2><div id="capacity-profiles" class="scroll"></div><div id="capacity-compare" class="scroll" hidden></div></article>
       <article><h2>排队与用量</h2><div id="capacity-reservations" class="scroll"></div>
         <form id="capacity-reservation-search" class="row"><label>预留 ID<input id="capacity-reservation-id" required pattern="[a-f0-9]{32}"></label><button class="secondary">查询详情</button></form>
-        <pre id="capacity-reservation" hidden></pre>
+        <section id="capacity-reservation" class="fact-panel" hidden tabindex="-1" aria-label="预留与实际计量"></section>
       </article>
-      <article><h2>扩缩容记录</h2><div id="capacity-actions" class="scroll"></div><div id="capacity-windows" class="scroll"></div></article>
+      <article><h2>扩缩容记录</h2><div id="capacity-actions" class="scroll"></div>
+        <section aria-labelledby="sampling-title">
+          <h3 id="sampling-title">采样趋势</h3>
+          <div class="row"><label>采样资源池<select id="sampling-pool"></select></label>
+          <label>观测指标<select id="sampling-metric"><option value="pending">排队请求</option><option value="ready_replicas">就绪副本</option><option value="observed_ttft_ms">观测首字延迟</option></select></label></div>
+          <p id="sampling-summary" class="muted" role="status"></p>
+          <canvas id="sampling-chart" width="680" height="220" aria-label="所选真实采样趋势，完整采样列于下表" role="img" hidden></canvas>
+          <div id="capacity-windows" class="scroll"></div>
+        </section>
+      </article>
       <div class="split">
         <article><h2>公平调度窗口</h2><div id="capacity-fair" class="scroll"></div></article>
         <article><h2>替代评估</h2><div id="capacity-evaluations" class="scroll"></div></article>
