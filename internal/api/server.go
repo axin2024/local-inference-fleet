@@ -42,6 +42,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /{$}", asset("index.html", "text/html; charset=utf-8"))
 	mux.HandleFunc("GET /fleet.css", asset("fleet.css", "text/css; charset=utf-8"))
 	mux.HandleFunc("GET /fleet.js", asset("fleet.js", "text/javascript; charset=utf-8"))
+	mux.HandleFunc("GET /applications.js", asset("applications.js", "text/javascript; charset=utf-8"))
 	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, r *http.Request) {
 		if err := s.store.Ready(r.Context()); err != nil {
 			writeError(w, http.StatusServiceUnavailable, "database-unavailable", "Database and schema are required.")
@@ -157,7 +158,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/node/packs/{pack}", s.auth(s.nodePack))
 	mux.HandleFunc("GET /api/node/packs/{pack}/files/{file}", s.auth(s.nodeFile))
 	s.capacityRoutes(mux)
-	mux.HandleFunc("POST /v1/chat/completions", s.auth(s.infer))
+	s.applicationRoutes(mux)
+	mux.HandleFunc("POST /v1/chat/completions", s.authenticate(s.infer, s.store.IdentifyInference))
 	return secureHeaders(mux)
 }
 
@@ -225,6 +227,10 @@ type state struct {
 }
 
 func (s *Server) auth(next handler) http.HandlerFunc {
+	return s.authenticate(next, s.store.Identify)
+}
+
+func (s *Server) authenticate(next handler, identify func(context.Context, string) (fleet.Identity, error)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		token, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
 		if !ok {
@@ -232,7 +238,7 @@ func (s *Server) auth(next handler) http.HandlerFunc {
 			writeError(w, http.StatusUnauthorized, "credential-required", "Supply a scoped bearer credential.")
 			return
 		}
-		i, err := s.store.Identify(r.Context(), token)
+		i, err := identify(r.Context(), token)
 		if errors.Is(err, fleet.ErrDenied) {
 			w.Header().Set("WWW-Authenticate", "Bearer")
 			writeError(w, http.StatusUnauthorized, "credential-invalid", "The credential is unknown, revoked or expired.")

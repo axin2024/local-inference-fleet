@@ -67,7 +67,12 @@ func (s *Store) Metrics(ctx context.Context, i Identity) (Metrics, error) {
 	if !i.Can("operator") {
 		return result, ErrDenied
 	}
-	requests, err := s.db.QueryContext(ctx, requestSelect+" WHERE r.tenant=? ORDER BY r.enqueued_at DESC,r.id LIMIT 250", i.Tenant)
+	where, args := " WHERE r.tenant=?", []any{i.Tenant}
+	if i.Role == "operator" {
+		where += " AND " + applicationActorFilter
+		args = append(args, i.Actor)
+	}
+	requests, err := s.db.QueryContext(ctx, requestSelect+where+" ORDER BY r.enqueued_at DESC,r.id LIMIT 250", args...)
 	if err != nil {
 		return result, err
 	}

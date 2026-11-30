@@ -7,6 +7,7 @@ param(
     [string]$EngineVersion,
     [string]$Evidence,
     [string]$Previous,
+    [int]$PreviousSchema = 0,
     [int]$Duration = 900,
     [int]$Warmup = 180,
     [int]$Repeat = 3,
@@ -41,6 +42,9 @@ $variables = @{
     MYSQL_PWD = $password
     FLEET_TEST_DSN = "fleet_test:$password@tcp(127.0.0.1:$port)/fleet_test"
 }
+if ($Scenario -eq 'Integration') {
+    $variables.FLEET_TEST_APPLICATION_DSN = "fleet_test:$password@tcp(127.0.0.1:$port)/fleet_application"
+}
 if ($Scenario -eq 'Upgrade') {
     $variables.FLEET_RESTORE_DSN = "fleet_test:$password@tcp(127.0.0.1:$port)/fleet_restore"
 }
@@ -57,6 +61,12 @@ CREATE DATABASE fleet_test CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin;
 CREATE USER 'fleet_test'@'127.0.0.1' IDENTIFIED BY '$password';
 GRANT ALL ON fleet_test.* TO 'fleet_test'@'127.0.0.1';
 "@ | Set-Content -LiteralPath $init -Encoding ascii
+    if ($Scenario -eq 'Integration') {
+        @'
+CREATE DATABASE fleet_application CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin;
+GRANT ALL ON fleet_application.* TO 'fleet_test'@'127.0.0.1';
+'@ | Add-Content -LiteralPath $init -Encoding ascii
+    }
     if ($Scenario -eq 'Upgrade') {
         @'
 CREATE DATABASE fleet_restore CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin;
@@ -102,7 +112,7 @@ GRANT ALL ON fleet_restore.* TO 'fleet_test'@'127.0.0.1';
             if ($LASTEXITCODE -ne 0) { throw 'Fleet engine rehearsal failed.' }
         } else {
             if (!$Previous -or !$Evidence) { throw 'Upgrade scenario requires Previous and Evidence.' }
-            python (Join-Path $PSScriptRoot 'upgrade-rehearsal.py') --fixture $fixture --previous $Previous --mysql-bin $mysqlBinPath --evidence $Evidence
+            python (Join-Path $PSScriptRoot 'upgrade-rehearsal.py') --fixture $fixture --previous $Previous --mysql-bin $mysqlBinPath --evidence $Evidence --previous-schema $PreviousSchema
             if ($LASTEXITCODE -ne 0) { throw 'Fleet upgrade and restore rehearsal failed.' }
         }
     } finally {

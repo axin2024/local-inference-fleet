@@ -104,30 +104,42 @@ func (s *Server) infer(w http.ResponseWriter, r *http.Request, i fleet.Identity)
 		return
 	}
 	reservation := r.Header.Get("X-Fleet-Reservation")
+	managed := i.ManagedApplication()
+	if managed && reservation != "" {
+		problem(w, fleet.ErrInvalid)
+		return
+	}
 	submission := fleet.Submission{Deduplication: key, Model: chat.Model,
 		Version: version, Context: estimate, MaxTokens: chat.MaxTokens, Streaming: chat.Stream, Timeout: time.Duration(limit) * time.Millisecond}
 	var entry fleet.Request
-	if reservation == "" {
+	if reservation == "" && !managed {
 		submission.Digest = warehouse.Digest(fmt.Appendf(append(bytes.Clone(body), 0), "%s\x00%d", version, limit))
 		entry, err = s.store.Enqueue(r.Context(), i, submission)
 	} else {
 		submission.Digest = warehouse.Digest(body)
 		comparison := chat
 		comparison.Model, comparison.Stream, comparison.StreamOptions = "", false, nil
-		encoded, err := json.Marshal(comparison)
-		if err != nil {
+		encoded, encodeErr := json.Marshal(comparison)
+		if encodeErr != nil {
 			problem(w, fleet.ErrInvalid)
 			return
 		}
 		submission.ComparisonHash = warehouse.Digest(encoded)
-		entry, err = s.store.AttachReservation(r.Context(), i, reservation, submission)
+		if managed {
+			submission.Digest = warehouse.Digest(fmt.Appendf(append(bytes.Clone(body), 0), "%d", limit))
+			entry, err = s.store.AdmitApplication(r.Context(), i, submission)
+		} else {
+			entry, err = s.store.AttachReservation(r.Context(), i, reservation, submission)
+		}
+	}
+	if entry.ID != "" {
+		w.Header().Set("X-Request-ID", key)
+		w.Header().Set("X-Fleet-Request", entry.ID)
 	}
 	if err != nil {
-		problem(w, err)
+		applicationProblem(w, err)
 		return
 	}
-	w.Header().Set("X-Request-ID", key)
-	w.Header().Set("X-Fleet-Request", entry.ID)
 	if reservation != "" {
 		w.Header().Set("X-Fleet-Reservation", reservation)
 	}
@@ -154,7 +166,7 @@ func (s *Server) infer(w http.ResponseWriter, r *http.Request, i fleet.Identity)
 		}
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			done.Failure = "admission-timeout"
-			if reservation != "" {
+			if reservation != "" || managed {
 				problem(w, fmt.Errorf("%w: deadline elapsed before dispatch", fleet.ErrAdmissionDeadline))
 				return
 			}
@@ -163,6 +175,11 @@ func (s *Server) infer(w http.ResponseWriter, r *http.Request, i fleet.Identity)
 		}
 		if errors.Is(err, fleet.ErrAdmissionDeadline) {
 			done.Failure = "primary-queue-timeout"
+			if managed {
+				done.Failure = "application-no-approved-fallback"
+				writeError(w, http.StatusTooManyRequests, done.Failure, "No ready model matches both the service class and the application allowlist.")
+				return
+			}
 		}
 		problem(w, err)
 		return

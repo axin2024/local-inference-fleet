@@ -17,6 +17,12 @@
 
 [快速开始与配置](docs/operations.md) · [2.0 容量调度手册](docs/capacity.md) · [2.0 产品需求](docs/requirements/08-容量调度-prd.md) · [验收记录](docs/validation.md)
 
+## 团队应用接入
+
+管理员在工作台「应用与密钥」配置负责人、服务等级、模型白名单、每分钟准入量和 UTC 月度 Token 上限，再签发应用密钥。密钥明文仅在签发响应显示。轮换可以设定旧密钥过渡期，撤销会拦截新调用，已受理的调用继续结算。应用负责人使用自己的工作台凭据读取接入示例、请求回执和账期用量。
+
+流式和普通调用均发送到 `/v1/chat/completions`，使用应用密钥和可选 `X-Request-ID`。该 ID 在应用内去重，服务端的 `X-Fleet-Request` 用于查回执。相同 ID 的重放可读原回执。预算先按估算输入与输出上限预留，实际结算使用引擎计数，缺失数据在请求上保留为空。资源池和替代模型同时受服务等级审批与应用白名单约束。
+
 ## 本地核验
 
 准备 Go 1.26、PowerShell 7 和 MySQL 8.4。完整本地模型演练还需要 Python 3.10+、llama-server 与两份经授权的 GGUF 文件。
@@ -25,11 +31,14 @@
 go test ./...
 go vet ./...
 node --check internal/api/ui/fleet.js
+node --check internal/api/ui/applications.js
 ```
 
 ```powershell
 pwsh -File scripts/test-mysql.ps1 -MySQLBin 'C:\mysql-8.4\bin'
 ```
+
+安装 Python Playwright 并提供 Chrome 时，可以将环境变量 `FLEET_TEST_APPLICATION_BROWSER` 设为 Python 可执行文件路径。同一条 MySQL 测试命令会同时验证桌面端管理员签发和手机端负责人试发、回执及预算回读。该演练使用可控的 HTTP 流式引擎。
 
 模型权重、推理引擎与 MySQL 需要自行取得。本项目使用 Apache-2.0 许可证。
 

@@ -38,20 +38,24 @@ jobs:
           test -z "$(gofmt -l cmd internal)"
           go vet ./...
           node --check internal/api/ui/fleet.js
+          node --check internal/api/ui/applications.js
       - name: Create an isolated test schema
         env:
           MYSQL_CONTAINER: ${{ job.services.mysql.id }}
         run: |
           docker exec -i -e MYSQL_PWD=local-ci-root-only "$MYSQL_CONTAINER" mysql --user=root <<'SQL'
           CREATE DATABASE fleet_test CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin;
+          CREATE DATABASE fleet_application CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin;
           CREATE USER 'fleet_test'@'%' IDENTIFIED BY 'local-ci-app-only';
           GRANT ALL PRIVILEGES ON fleet_test.* TO 'fleet_test'@'%';
+          GRANT ALL PRIVILEGES ON fleet_application.* TO 'fleet_test'@'%';
           SQL
       - name: Run MySQL, deployment and admission tests
         env:
           MYSQL_TEST_PORT: ${{ job.services.mysql.ports[3306] }}
         run: |
           export FLEET_TEST_DSN="fleet_test:local-ci-app-only@tcp(127.0.0.1:$MYSQL_TEST_PORT)/fleet_test"
+          export FLEET_TEST_APPLICATION_DSN="fleet_test:local-ci-app-only@tcp(127.0.0.1:$MYSQL_TEST_PORT)/fleet_application"
           go test -race -count=1 -timeout 10m -v ./...
       - name: Build standalone binaries
         run: |

@@ -34,6 +34,10 @@ func (s *Store) Timeline(ctx context.Context, i Identity, object string, before 
 	query := `SELECT sequence,actor,action,object_id,JSON_REMOVE(detail,'$.session'),happened_at
 		FROM audit WHERE tenant=? AND object_id=?`
 	args := []any{i.Tenant, object}
+	if i.Role == "operator" {
+		query += " AND (action NOT LIKE 'application-%' OR EXISTS (SELECT 1 FROM fleet_applications a WHERE a.tenant=audit.tenant AND a.app=audit.object_id AND a.owner=?))"
+		args = append(args, i.Actor)
+	}
 	if before != 0 {
 		query += " AND sequence<?"
 		args = append(args, before)

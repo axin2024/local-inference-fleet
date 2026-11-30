@@ -67,19 +67,22 @@ type Attempt struct {
 	Engine    *string `json:"engine_ref"`
 }
 
-const requestSelect = `SELECT r.id,r.actor,r.dedupe_key,r.input_digest,r.model,r.requested_version,r.context_tokens,r.max_tokens,r.streaming,r.state,r.deadline,
+const requestColumns = `SELECT r.id,r.actor,r.dedupe_key,r.input_digest,r.model,r.requested_version,r.context_tokens,r.max_tokens,r.streaming,r.state,r.deadline,
 	r.route_revision,COALESCE(r.instance,''),COALESCE(r.pack,''),COALESCE(r.node,''),r.node_epoch,r.reserved_kv,r.first_token_ms,
 	r.generated_tokens,r.prompt_tokens,COALESCE(r.usage_source,''),r.output_bytes,COALESCE(r.error_kind,''),r.enqueued_at,r.bound_at,r.ended_at,
-	COALESCE(a.model_version,''),COALESCE(a.execution,''),a.engine_ref FROM inference_requests r
+	COALESCE(a.model_version,''),COALESCE(a.execution,''),a.engine_ref`
+const requestTables = ` FROM inference_requests r
 	LEFT JOIN inference_attempts a ON (a.tenant,a.request_id)=(r.tenant,r.id)`
+const requestSelect = requestColumns + requestTables
 
-func scanRequest(row scanner) (Request, error) {
+func scanRequest(row scanner, additional ...any) (Request, error) {
 	var result Request
 	var attempt Attempt
-	err := row.Scan(&result.ID, &result.Actor, &result.Key, &result.inputDigest, &result.Model, &result.Version, &result.Context,
+	fields := []any{&result.ID, &result.Actor, &result.Key, &result.inputDigest, &result.Model, &result.Version, &result.Context,
 		&result.MaxTokens, &result.Streaming, &result.State, &result.Deadline, &result.Route, &result.Instance, &result.Pack,
 		&result.Node, &result.Epoch, &result.reservedMemory, &result.FirstMS, &result.Generated, &result.Prompt,
-		&result.UsageSource, &result.OutputBytes, &result.Failure, &result.Enqueued, &result.Bound, &result.End, &attempt.Version, &attempt.Execution, &attempt.Engine)
+		&result.UsageSource, &result.OutputBytes, &result.Failure, &result.Enqueued, &result.Bound, &result.End, &attempt.Version, &attempt.Execution, &attempt.Engine}
+	err := row.Scan(append(fields, additional...)...)
 	if attempt.Version != "" {
 		result.Attempt = &attempt
 	}
@@ -113,8 +116,8 @@ func (s *Store) Request(ctx context.Context, i Identity, id string) (Request, er
 		return Request{}, ErrMissing
 	}
 	value, err := getRequest(ctx, s.db, i.Tenant, id)
-	if err == nil && i.Role == "application" && value.Actor != i.Actor {
-		return Request{}, ErrMissing
+	if err == nil {
+		err = applicationActorAccess(ctx, s.db, i, value.Actor)
 	}
 	return value, err
 }
@@ -409,6 +412,9 @@ func (s *Store) Finish(ctx context.Context, tenant, id string, done Completion) 
 			return Request{}, err
 		}
 		if err := settleReservation(ctx, tx, tenant, value, done); err != nil {
+			return Request{}, err
+		}
+		if err := settleApplication(ctx, tx, tenant, id, done); err != nil {
 			return Request{}, err
 		}
 		return getRequest(ctx, tx, tenant, id)

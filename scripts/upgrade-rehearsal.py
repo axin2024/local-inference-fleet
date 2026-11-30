@@ -123,10 +123,11 @@ def run(args):
     try:
         previous_version = cli(legacy, "version").decode()
         version = re.fullmatch(r"v1\.(0|1)\.0 \([0-9a-f]{40}\)", previous_version)
-        check(version is not None, "expected a v1.0.0 or v1.1.0 release binary")
+        check(version is not None or args.previous_schema > 0, "specify the prior schema for a source snapshot")
+        previous_schema = args.previous_schema or (2 + int(version[1]))
         cli(legacy, "migrate")
         before_schema = sql("fleet_test", "SELECT version FROM schema_migrations")
-        check(int(before_schema) == 2 + int(version[1]), "previous binary installed an unexpected schema")
+        check(int(before_schema) == previous_schema, "previous binary installed an unexpected schema")
         env["FLEET_DISPATCH_KEY"] = cli(legacy, "secret").decode()
         admin, app, node = token("operator", "admin"), token("app", "application"), token("node-old", "node")
         source = root / "package"
@@ -168,7 +169,7 @@ def run(args):
         close_process(legacy_control)
         cli(current, "migrate")
         schema = sql("fleet_test", "SELECT version FROM schema_migrations")
-        check(schema == "8", "current schema migration incomplete")
+        check(schema == "9", "current schema migration incomplete")
         latest_control, origin = serve(current, registry, source_dsn)
 
         def verify(origin):
@@ -176,7 +177,7 @@ def run(args):
             check(historical["id"] == before["id"] and historical["pack"] == pack and historical["instance"] == item["id"] and
                   historical["generated_tokens"] == before["generated_tokens"] and historical["state"] == "completed" and
                   historical["attempt"] == {"model_version": "old", "execution": "cpu",
-                                            "engine_ref": "fixture-engine" if version[1] == "1" else None}, "old request binding changed")
+                                            "engine_ref": "fixture-engine" if previous_schema >= 3 else None}, "old request binding changed")
             check(api(origin, route_path, admin)["revision"] == 1, "old route revision changed")
             try:
                 api(origin, chat_path, app, chat, key)
@@ -327,4 +328,5 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     for argument in ("fixture", "previous", "mysql-bin", "evidence"):
         parser.add_argument("--" + argument, required=True)
+    parser.add_argument("--previous-schema", type=int, default=0)
     run(parser.parse_args())

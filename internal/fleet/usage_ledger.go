@@ -2,6 +2,7 @@ package fleet
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	"github.com/axin2024/local-inference-fleet/internal/warehouse"
@@ -50,6 +51,11 @@ func (s *Store) UsageLedger(ctx context.Context, i Identity, filter UsageLedgerF
 	}
 	where := " WHERE v.tenant=? AND v.created_at>=? AND v.created_at<?"
 	args := []any{i.Tenant, filter.From.UTC(), filter.Until.UTC()}
+	actorFilter := strings.ReplaceAll(applicationActorFilter, "=r.", "=v.")
+	if i.Role == "operator" {
+		where += " AND " + actorFilter
+		args = append(args, i.Actor)
+	}
 	if filter.Model != "" {
 		where += " AND v.model=?"
 		args = append(args, filter.Model)
@@ -64,8 +70,12 @@ func (s *Store) UsageLedger(ctx context.Context, i Identity, filter UsageLedgerF
 	}
 	if filter.Before != "" {
 		var created time.Time
-		err := s.db.QueryRowContext(ctx, `SELECT created_at FROM inference_reservations WHERE tenant=? AND id=?`,
-			i.Tenant, filter.Before).Scan(&created)
+		cursor, cursorArgs := "SELECT v.created_at FROM inference_reservations v WHERE v.tenant=? AND v.id=?", []any{i.Tenant, filter.Before}
+		if i.Role == "operator" {
+			cursor += " AND " + actorFilter
+			cursorArgs = append(cursorArgs, i.Actor)
+		}
+		err := s.db.QueryRowContext(ctx, cursor, cursorArgs...).Scan(&created)
 		if err != nil {
 			return UsageLedgerPage{}, missing(err)
 		}

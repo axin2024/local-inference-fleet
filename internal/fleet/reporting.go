@@ -33,6 +33,10 @@ func (s *Store) Requests(ctx context.Context, i Identity, filter RequestFilter) 
 		return RequestPage{}, ErrInvalid
 	}
 	where, args := requestWindow(i.Tenant, filter)
+	if i.Role == "operator" {
+		where += " AND " + applicationActorFilter
+		args = append(args, i.Actor)
+	}
 	if filter.State != "" {
 		where += " AND r.state=?"
 		args = append(args, filter.State)
@@ -42,7 +46,13 @@ func (s *Store) Requests(ctx context.Context, i Identity, filter RequestFilter) 
 			return RequestPage{}, ErrInvalid
 		}
 		var enqueued time.Time
-		err := s.db.QueryRowContext(ctx, `SELECT enqueued_at FROM inference_requests WHERE tenant=? AND id=?`, i.Tenant, filter.Before).Scan(&enqueued)
+		query := "SELECT r.enqueued_at FROM inference_requests r WHERE r.tenant=? AND r.id=?"
+		cursorArgs := []any{i.Tenant, filter.Before}
+		if i.Role == "operator" {
+			query += " AND " + applicationActorFilter
+			cursorArgs = append(cursorArgs, i.Actor)
+		}
+		err := s.db.QueryRowContext(ctx, query, cursorArgs...).Scan(&enqueued)
 		if err != nil {
 			return RequestPage{}, missing(err)
 		}
@@ -91,6 +101,10 @@ func (s *Store) Usage(ctx context.Context, i Identity, filter RequestFilter) ([]
 		return nil, ErrInvalid
 	}
 	where, args := requestWindow(i.Tenant, filter)
+	if i.Role == "operator" {
+		where += " AND " + applicationActorFilter
+		args = append(args, i.Actor)
+	}
 	rows, err := s.db.QueryContext(ctx, `SELECT r.tenant,r.model,p.model,p.version,r.state,COUNT(*),COUNT(r.prompt_tokens),COUNT(r.generated_tokens),
 		SUM(r.prompt_tokens),SUM(r.generated_tokens) FROM inference_requests r JOIN packs p ON (p.tenant,p.digest)=(r.tenant,r.pack)`+
 		where+` GROUP BY r.tenant,r.model,p.model,p.version,r.state ORDER BY r.model,p.version,r.state,p.model`, args...)

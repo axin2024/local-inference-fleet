@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	mysql "github.com/go-sql-driver/mysql"
@@ -105,13 +106,25 @@ func (s *Store) Ready(ctx context.Context) error {
 	return s.db.QueryRowContext(ctx, `SELECT (SELECT COUNT(*) FROM inference_reservations WHERE id='')
 		+ (SELECT COUNT(protected_cache_packs) FROM nodes WHERE id='')
 		+ (SELECT COUNT(import_receipt) FROM packs WHERE digest='')
-		+ (SELECT COUNT(*) FROM model_imports WHERE digest='')`).Scan(&value)
+		+ (SELECT COUNT(*) FROM model_imports WHERE digest='')
+		+ (SELECT COUNT(*) FROM fleet_app_requests WHERE request_id='')`).Scan(&value)
 }
 
 type Identity struct {
-	Tenant string `json:"tenant"`
-	Actor  string `json:"actor"`
-	Role   string `json:"role"`
+	Tenant      string `json:"tenant"`
+	Actor       string `json:"actor"`
+	Role        string `json:"role"`
+	application string
+	keyID       string
+}
+
+func (i Identity) ManagedApplication() bool { return i.application != "" }
+
+func (i Identity) policyActor() string {
+	if i.ManagedApplication() {
+		return i.application
+	}
+	return i.Actor
 }
 
 func (i Identity) Can(roles ...string) bool {
@@ -125,7 +138,7 @@ type Grant struct {
 }
 
 func (s *Store) Provision(ctx context.Context, i Identity, duration time.Duration) (Grant, error) {
-	if !warehouse.ValidID(i.Tenant) || !warehouse.ValidID(i.Actor) ||
+	if !warehouse.ValidID(i.Tenant) || !warehouse.ValidID(i.Actor) || strings.HasPrefix(i.Actor, managedActorPrefix) ||
 		!slices.Contains([]string{"admin", "operator", "application", "node"}, i.Role) ||
 		duration < time.Minute || duration > 31*24*time.Hour {
 		return Grant{}, ErrInvalid

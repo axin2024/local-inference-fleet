@@ -135,8 +135,8 @@ func (s *Store) Reservation(ctx context.Context, i Identity, id string) (Reserva
 		if err != nil {
 			return Reservation{}, err
 		}
-		if i.Role == "application" && value.Actor != i.Actor {
-			return Reservation{}, ErrMissing
+		if err := applicationActorAccess(ctx, tx, i, value.Actor); err != nil {
+			return Reservation{}, err
 		}
 		if err := readReservationBudget(ctx, tx, i.Tenant, &value); err != nil {
 			return Reservation{}, err
@@ -156,6 +156,16 @@ func (s *Store) Reserve(ctx context.Context, i Identity, key string, input Reser
 	if !i.Can("application") {
 		return Reservation{}, ErrDenied
 	}
+	return transaction(ctx, s, func(tx *sql.Tx) (Reservation, error) {
+		_, quota, err := lockTenant(ctx, tx, i.Tenant)
+		if err != nil {
+			return Reservation{}, err
+		}
+		return reserve(ctx, tx, i, quota, key, input)
+	})
+}
+
+func reserve(ctx context.Context, tx *sql.Tx, i Identity, quota int, key string, input ReservationInput) (Reservation, error) {
 	if input.Task == "" {
 		input.Task = "chat"
 	}
@@ -177,107 +187,101 @@ func (s *Store) Reserve(ctx context.Context, i Identity, key string, input Reser
 		return Reservation{}, err
 	}
 	digest := warehouse.Digest([]byte(encoded))
-	return transaction(ctx, s, func(tx *sql.Tx) (Reservation, error) {
-		_, quota, err := lockTenant(ctx, tx, i.Tenant)
-		if err != nil {
-			return Reservation{}, err
-		}
-		prior, err := scanReservation(tx.QueryRowContext(ctx, `SELECT `+reservationColumns+` FROM inference_reservations
+	prior, err := scanReservation(tx.QueryRowContext(ctx, `SELECT `+reservationColumns+` FROM inference_reservations
 			WHERE tenant=? AND actor=? AND request_key=?`, i.Tenant, i.Actor, key))
-		if err == nil {
-			if prior.digest != digest {
-				return Reservation{}, fmt.Errorf("%w: reservation key reused with different input", ErrConflict)
-			}
-			prior.Replayed = true
-			err = readReservationBudget(ctx, tx, i.Tenant, &prior)
-			return prior, err
+	if err == nil {
+		if prior.digest != digest {
+			return Reservation{}, fmt.Errorf("%w: reservation key reused with different input", ErrConflict)
 		}
-		if !errors.Is(err, ErrMissing) {
+		prior.Replayed = true
+		err = readReservationBudget(ctx, tx, i.Tenant, &prior)
+		return prior, err
+	}
+	if !errors.Is(err, ErrMissing) {
+		return Reservation{}, err
+	}
+	now := time.Now().UTC()
+	if remaining := input.Deadline.Sub(now); remaining < 100*time.Millisecond || remaining > 180*time.Second {
+		return Reservation{}, fmt.Errorf("%w: deadline must be 100 to 180000 ms in the future", ErrInvalid)
+	}
+	c, err := fetchClass(ctx, tx, i.Tenant, input.Class, 0)
+	if err != nil {
+		return Reservation{}, err
+	}
+	if !c.Enabled || (len(c.Applications) != 0 && !slices.Contains(c.Applications, i.policyActor())) {
+		return Reservation{}, ErrMissing
+	}
+	if input.RetryOf != "" {
+		if err := validateReservationRetry(ctx, tx, i, input); err != nil {
 			return Reservation{}, err
 		}
-		now := time.Now().UTC()
-		if remaining := input.Deadline.Sub(now); remaining < 100*time.Millisecond || remaining > 180*time.Second {
-			return Reservation{}, fmt.Errorf("%w: deadline must be 100 to 180000 ms in the future", ErrInvalid)
+	}
+	expires := input.Deadline
+	if c.DeadlineMS != 0 {
+		if limit := now.Add(time.Duration(c.DeadlineMS) * time.Millisecond); limit.Before(expires) {
+			expires = limit
 		}
-		c, err := fetchClass(ctx, tx, i.Tenant, input.Class, 0)
+	}
+	pools := make([]CapacityPool, 0, len(c.Pools))
+	var primary CapacityPool
+	for _, name := range c.Pools {
+		pool, err := fetchPool(ctx, tx, i.Tenant, name, 0)
 		if err != nil {
 			return Reservation{}, err
 		}
-		if !c.Enabled || (len(c.Applications) != 0 && !slices.Contains(c.Applications, i.Actor)) {
-			return Reservation{}, ErrMissing
+		if pool.Domain != c.Domain || input.InputTokens+input.MaxOutput > pool.MaxContext {
+			continue
 		}
-		if input.RetryOf != "" {
-			if err := validateReservationRetry(ctx, tx, i, input); err != nil {
-				return Reservation{}, err
-			}
+		pools = append(pools, pool)
+		if primary.Name == "" && pool.Model == input.Model {
+			primary = pool
 		}
-		expires := input.Deadline
-		if c.DeadlineMS != 0 {
-			if limit := now.Add(time.Duration(c.DeadlineMS) * time.Millisecond); limit.Before(expires) {
-				expires = limit
-			}
-		}
-		pools := make([]CapacityPool, 0, len(c.Pools))
-		var primary CapacityPool
-		for _, name := range c.Pools {
-			pool, err := fetchPool(ctx, tx, i.Tenant, name, 0)
-			if err != nil {
-				return Reservation{}, err
-			}
-			if pool.Domain != c.Domain || input.InputTokens+input.MaxOutput > pool.MaxContext {
-				continue
-			}
-			pools = append(pools, pool)
-			if primary.Name == "" && pool.Model == input.Model {
-				primary = pool
-			}
-		}
-		if primary.Name == "" {
-			return Reservation{}, fmt.Errorf("%w: no primary pool fits the class and context", ErrContext)
-		}
-		alternatives, err := allowedAlternatives(ctx, tx, i, c, primary, pools, input)
-		if err != nil {
-			return Reservation{}, err
-		}
-		var inputHeld, outputHeld int64
-		var queued int
-		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(IF(service_class=?,input_tokens,0)),0),
+	}
+	if primary.Name == "" {
+		return Reservation{}, fmt.Errorf("%w: no primary pool fits the class and context", ErrContext)
+	}
+	alternatives, err := allowedAlternatives(ctx, tx, i, c, primary, pools, input)
+	if err != nil {
+		return Reservation{}, err
+	}
+	var inputHeld, outputHeld int64
+	var queued int
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(IF(service_class=?,input_tokens,0)),0),
 			COALESCE(SUM(IF(service_class=?,output_tokens,0)),0),COALESCE(SUM(state IN ('reserved','queued')),0)
 			FROM inference_reservations WHERE tenant=? AND state IN ('reserved','queued','running')`, c.Name, c.Name, i.Tenant).
-			Scan(&inputHeld, &outputHeld, &queued); err != nil {
-			return Reservation{}, err
-		}
-		state, reason := "reserved", "awaiting-input"
-		if queued >= quota || inputHeld+int64(input.InputTokens) > int64(c.InputBudget) || outputHeld+int64(input.MaxOutput) > int64(c.OutputBudget) {
-			state, reason = "rejected", "token-or-queue-budget"
-		}
-		if c.MaxFeeMicros != nil && primary.Tariff.estimate(input.InputTokens, input.MaxOutput) > *c.MaxFeeMicros {
-			state, reason = "rejected", "request-fee-budget"
-		}
-		raw, err := document(alternatives)
-		if err != nil {
-			return Reservation{}, err
-		}
-		id := randomHex(16)
-		switchAfter := now.Add(time.Duration(c.QueueMS) * time.Millisecond)
-		if switchAfter.After(expires) {
-			switchAfter = expires
-		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO inference_reservations(tenant,id,actor,request_key,input_digest,service_class,
+		Scan(&inputHeld, &outputHeld, &queued); err != nil {
+		return Reservation{}, err
+	}
+	state, reason := "reserved", "awaiting-input"
+	if queued >= quota || inputHeld+int64(input.InputTokens) > int64(c.InputBudget) || outputHeld+int64(input.MaxOutput) > int64(c.OutputBudget) {
+		state, reason = "rejected", "token-or-queue-budget"
+	}
+	if c.MaxFeeMicros != nil && primary.Tariff.estimate(input.InputTokens, input.MaxOutput) > *c.MaxFeeMicros {
+		state, reason = "rejected", "request-fee-budget"
+	}
+	raw, err := document(alternatives)
+	if err != nil {
+		return Reservation{}, err
+	}
+	id := randomHex(16)
+	switchAfter := now.Add(time.Duration(c.QueueMS) * time.Millisecond)
+	if switchAfter.After(expires) {
+		switchAfter = expires
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO inference_reservations(tenant,id,actor,request_key,input_digest,service_class,
 			class_revision,pool,pool_revision,model,task,input_tokens,output_tokens,state,queue_reason,alternatives,switch_after,expires_at,retry_of,released_at)
 			VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,NULLIF(?,''),IF(?='rejected',UTC_TIMESTAMP(6),NULL))`, i.Tenant, id, i.Actor, key, digest,
-			c.Name, c.Revision, primary.Name, primary.Revision, input.Model, input.Task, input.InputTokens, input.MaxOutput,
-			state, reason, raw, switchAfter, expires, input.RetryOf, state)
-		if err != nil {
-			return Reservation{}, err
-		}
-		value, err := reservationBy(ctx, tx, i.Tenant, id)
-		if err == nil && c.MaxFeeMicros != nil {
-			estimate := primary.Tariff.estimate(input.InputTokens, input.MaxOutput)
-			value.MaxFeeMicros, value.PrimaryQuote = c.MaxFeeMicros, &estimate
-		}
-		return value, err
-	})
+		c.Name, c.Revision, primary.Name, primary.Revision, input.Model, input.Task, input.InputTokens, input.MaxOutput,
+		state, reason, raw, switchAfter, expires, input.RetryOf, state)
+	if err != nil {
+		return Reservation{}, err
+	}
+	value, err := reservationBy(ctx, tx, i.Tenant, id)
+	if err == nil && c.MaxFeeMicros != nil {
+		estimate := primary.Tariff.estimate(input.InputTokens, input.MaxOutput)
+		value.MaxFeeMicros, value.PrimaryQuote = c.MaxFeeMicros, &estimate
+	}
+	return value, err
 }
 
 func validateReservationRetry(ctx context.Context, tx *sql.Tx, i Identity, input ReservationInput) error {
@@ -315,7 +319,7 @@ func allowedAlternatives(ctx context.Context, tx *sql.Tx, i Identity, c ServiceC
 			return nil, err
 		}
 		if value.RevokedAt == nil && value.Domain == c.Domain && value.Primary == primary.Pack && value.Task == input.Task &&
-			(len(value.Applications) == 0 || slices.Contains(value.Applications, i.Actor)) {
+			(len(value.Applications) == 0 || slices.Contains(value.Applications, i.policyActor())) {
 			approved[value.Alternate] = id
 		}
 	}
@@ -331,7 +335,9 @@ func allowedAlternatives(ctx context.Context, tx *sql.Tx, i Identity, c ServiceC
 			}
 		}
 		if !matched {
-			return nil, fmt.Errorf("%w: allowed_fallbacks includes %q without a matching approval", ErrInvalid, model)
+			if i.application == "" {
+				return nil, fmt.Errorf("%w: allowed_fallbacks includes %q without a matching approval", ErrInvalid, model)
+			}
 		}
 	}
 	return result, nil
@@ -353,53 +359,57 @@ func (s *Store) AttachReservation(ctx context.Context, i Identity, id string, x 
 		if err != nil {
 			return Request{}, err
 		}
-		r, err := lockReservation(ctx, tx, i.Tenant, id)
-		if err != nil {
-			return Request{}, err
+		return attachReservation(ctx, tx, i, quota, id, "reservation:"+id, x)
+	})
+}
+
+func attachReservation(ctx context.Context, tx *sql.Tx, i Identity, quota int, id, key string, x Submission) (Request, error) {
+	r, err := lockReservation(ctx, tx, i.Tenant, id)
+	if err != nil {
+		return Request{}, err
+	}
+	if i.Actor != r.Actor {
+		return Request{}, ErrMissing
+	}
+	if r.RequestID != "" {
+		prior, err := getRequest(ctx, tx, i.Tenant, r.RequestID)
+		if err == nil && prior.inputDigest != x.Digest {
+			return Request{}, fmt.Errorf("%w: reservation already used for another prompt", ErrConflict)
 		}
-		if i.Actor != r.Actor {
-			return Request{}, ErrMissing
-		}
-		if r.RequestID != "" {
-			prior, err := getRequest(ctx, tx, i.Tenant, r.RequestID)
-			if err == nil && prior.inputDigest != x.Digest {
-				return Request{}, fmt.Errorf("%w: reservation already used for another prompt", ErrConflict)
-			}
-			prior.Replayed = true
-			return prior, err
-		}
-		if r.State != "reserved" || !time.Now().Before(r.Expires) {
-			return Request{}, fmt.Errorf("%w: reservation is %s or has expired", ErrConflict, r.State)
-		}
-		if x.Model != r.Model || x.Context > r.InputTokens || x.MaxTokens > r.OutputTokens {
-			return Request{}, fmt.Errorf("%w: request exceeds its reserved model or token bounds", ErrInvalid)
-		}
-		var queued int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM inference_requests WHERE tenant=? AND state='queued' AND deadline>UTC_TIMESTAMP(6)`,
-			i.Tenant).Scan(&queued); err != nil {
-			return Request{}, err
-		}
-		if queued >= quota {
-			return Request{}, fmt.Errorf("%w: tenant inference queue is full", ErrCapacity)
-		}
-		pool, err := fetchPool(ctx, tx, i.Tenant, r.Pool, r.PoolRevision)
-		if err != nil {
-			return Request{}, err
-		}
-		requestID := randomHex(16)
-		_, err = tx.ExecContext(ctx, `INSERT INTO inference_requests(tenant,id,actor,dedupe_key,input_digest,model,requested_version,
+		prior.Replayed = true
+		return prior, err
+	}
+	if r.State != "reserved" || !time.Now().Before(r.Expires) {
+		return Request{}, fmt.Errorf("%w: reservation is %s or has expired", ErrConflict, r.State)
+	}
+	if x.Model != r.Model || x.Context > r.InputTokens || x.MaxTokens > r.OutputTokens {
+		return Request{}, fmt.Errorf("%w: request exceeds its reserved model or token bounds", ErrInvalid)
+	}
+	var queued int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM inference_requests WHERE tenant=? AND state='queued' AND deadline>UTC_TIMESTAMP(6)`,
+		i.Tenant).Scan(&queued); err != nil {
+		return Request{}, err
+	}
+	if queued >= quota {
+		return Request{}, fmt.Errorf("%w: tenant inference queue is full", ErrCapacity)
+	}
+	pool, err := fetchPool(ctx, tx, i.Tenant, r.Pool, r.PoolRevision)
+	if err != nil {
+		return Request{}, err
+	}
+	requestID := randomHex(16)
+	_, err = tx.ExecContext(ctx, `INSERT INTO inference_requests(tenant,id,actor,dedupe_key,input_digest,model,requested_version,
 			context_tokens,max_tokens,streaming,state,deadline,pack,evaluation_input_digest)
 			VALUES(?,?,?,?,?,?,'',?,?,?,'queued',?,?,NULLIF(?,''))`, i.Tenant,
-			requestID, i.Actor, "reservation:"+id, x.Digest, x.Model, x.Context, x.MaxTokens, x.Streaming, r.Expires, pool.Pack, x.ComparisonHash)
-		if err != nil {
-			return Request{}, conflict(err)
-		}
-		if _, err = tx.ExecContext(ctx, `UPDATE inference_reservations SET state='queued',queue_reason='primary-queue',request_id=?
+		requestID, i.Actor, key, x.Digest, x.Model, x.Context, x.MaxTokens, x.Streaming, r.Expires, pool.Pack, x.ComparisonHash)
+	if err != nil {
+		return Request{}, conflict(err)
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE inference_reservations SET state='queued',queue_reason='primary-queue',request_id=?
 			WHERE tenant=? AND id=?`, requestID, i.Tenant, id); err != nil {
-			return Request{}, err
-		}
-		return getRequest(ctx, tx, i.Tenant, requestID)
-	})
+		return Request{}, err
+	}
+	return getRequest(ctx, tx, i.Tenant, requestID)
 }
 
 func (s *Store) CancelReservation(ctx context.Context, i Identity, id string) (Reservation, error) {
@@ -417,8 +427,8 @@ func (s *Store) CancelReservation(ctx context.Context, i Identity, id string) (R
 		if err != nil {
 			return Reservation{}, err
 		}
-		if i.Role == "application" && r.Actor != i.Actor {
-			return Reservation{}, ErrMissing
+		if err := applicationActorAccess(ctx, tx, i, r.Actor); err != nil {
+			return Reservation{}, err
 		}
 		if r.State == "running" {
 			return r, fmt.Errorf("%w: cancel a running stream by closing the connection", ErrConflict)
@@ -430,6 +440,9 @@ func (s *Store) CancelReservation(ctx context.Context, i Identity, id string) (R
 			if _, err := tx.ExecContext(ctx, `UPDATE inference_requests SET state='cancelled',error_kind='reservation-cancelled',
 				generated_tokens=0,prompt_tokens=0,ended_at=UTC_TIMESTAMP(6) WHERE tenant=? AND id=? AND state='queued'`,
 				i.Tenant, r.RequestID); err != nil {
+				return Reservation{}, err
+			}
+			if err := settleApplication(ctx, tx, i.Tenant, r.RequestID, Completion{}); err != nil {
 				return Reservation{}, err
 			}
 		}

@@ -6,6 +6,7 @@
   <title>Local Inference Fleet · 推理集群</title>
   <link rel="stylesheet" href="/fleet.css">
   <script defer src="/fleet.js"></script>
+  <script defer src="/applications.js"></script>
 </head>
 <body>
   <aside>
@@ -14,6 +15,7 @@
       <button type="button" data-tab="overview" aria-current="page">集群</button>
       <button type="button" data-tab="release">发布</button>
       <button type="button" data-tab="inference">推理</button>
+      <button type="button" data-tab="applications">应用与密钥</button>
       <button type="button" data-tab="operations">计量</button>
       <button type="button" data-tab="capacity">容量</button>
     </nav>
@@ -100,6 +102,69 @@
           <pre id="request-receipt" hidden></pre>
           <form id="infer-inspect-reservation" class="row"><label>预留 ID<input id="infer-reservation-id" required pattern="[a-f0-9]{32}"></label><button class="secondary">查看预留</button></form>
           <pre id="infer-reservation-receipt" hidden></pre>
+        </article>
+      </div>
+    </section>
+    <section id="applications" class="tab" hidden>
+      <article>
+        <div class="heading"><h2>应用</h2><button id="app-refresh" type="button" class="secondary">刷新</button></div>
+        <div class="row"><label>选择应用<select id="app-select"></select></label><button type="button" id="app-new" class="secondary" hidden>新建应用</button></div>
+        <form id="app-config" class="stack" hidden>
+          <div class="row"><label>应用标识<input id="app-name" required maxlength="63"></label>
+            <label>负责人账号<input id="app-owner" required maxlength="63"></label>
+            <label>服务等级<input id="app-class" required maxlength="63"></label></div>
+          <label>允许模型，用逗号分隔<input id="app-models" required></label>
+          <div class="row"><label>每分钟请求数<input id="app-rate" type="number" min="1" max="10000" value="60" required></label>
+            <label>每月 Token 预算（UTC）<input id="app-limit" type="number" min="1" max="1000000000000" value="10000" required></label></div>
+          <div class="row"><button>保存应用</button><span id="app-revision" class="muted"></span></div>
+        </form>
+      </article>
+      <div id="app-details" hidden>
+        <div class="split">
+          <article><h2>调用指南</h2>
+            <p id="app-scope"></p>
+            <pre id="app-example"></pre>
+            <button id="app-copy-example" class="secondary" type="button">复制示例</button>
+            <p class="muted">保留 X-Fleet-Request 以查询回执。429 表示应用速率、预算或服务等级限制。相同 X-Request-ID 可查原回执，重新执行请使用新 ID。</p>
+            <form id="app-try" class="stack">
+              <label>模型<select id="app-try-model" required></select></label>
+              <div class="row"><label>应用密钥<input type="password" id="app-try-key" autocomplete="off" required></label>
+                <label>生成上限<input id="app-try-limit" type="number" min="1" max="8192" value="16" required></label></div>
+              <label>输入<textarea id="app-try-prompt" rows="3" required></textarea></label>
+              <label class="inline"><input id="app-try-stream" type="checkbox" checked>流式</label>
+              <div class="row"><button id="app-try-run">试发</button><button id="app-try-cancel" class="secondary" type="button" disabled>停止接收</button></div>
+            </form>
+            <p id="app-try-status" role="status"></p><pre id="app-try-result" aria-label="试发模型输出"></pre>
+          </article>
+          <article><h2>应用密钥</h2>
+            <div class="scroll" id="app-keys"></div>
+            <form id="app-key-form" class="stack" hidden>
+              <label>轮换旧密钥（留空时新增）<select id="app-replace"></select></label>
+              <div class="row"><label>新密钥有效时长（小时）<input id="app-key-hours" type="number" min="1" max="8784" value="720" required></label>
+                <label>旧密钥过渡期（秒）<input id="app-key-grace" type="number" min="0" max="604800" value="0" required></label></div>
+              <button>签发密钥</button>
+            </form>
+            <div id="app-issued" class="fact-panel" hidden><p role="status">密钥仅在此处显示一次。请先复制到安全位置。</p>
+              <pre id="app-issued-token" tabindex="0" aria-label="新应用密钥"></pre>
+              <div class="row"><button type="button" class="secondary" id="app-copy-key">复制</button><button type="button" class="secondary" id="app-hide-key">清除展示</button></div>
+            </div>
+          </article>
+        </div>
+        <article><h2>Token 预算</h2>
+          <form id="app-budget-form" class="row"><label>UTC 月份<input id="app-period" type="month"></label><button class="secondary">查询账期</button></form>
+          <p id="app-budget"></p><div class="scroll" id="app-key-usage"></div>
+        </article>
+        <article><h2>请求回执</h2>
+          <form id="app-request-form" class="row">
+            <label>请求 ID<input id="app-request-id" maxlength="96"></label>
+            <label>模型<input id="app-request-model" maxlength="63"></label>
+            <label>状态<select id="app-request-state"><option value="">全部</option><option value="queued">排队</option><option value="bound">执行中</option><option value="completed">完成</option><option value="partial">部分完成</option><option value="failed">失败</option><option value="cancelled">已取消</option></select></label>
+            <label>从<input id="app-request-from" type="datetime-local"></label><label>至<input id="app-request-until" type="datetime-local"></label>
+            <button>查询</button>
+          </form>
+          <div class="scroll" id="app-requests"></div>
+          <button type="button" class="secondary" id="app-older" hidden>更早的请求</button>
+          <details id="app-request-detail" hidden><summary>所选请求详情</summary><pre id="app-request-raw"></pre></details>
         </article>
       </div>
     </section>

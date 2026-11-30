@@ -936,6 +936,7 @@ async function handle(action) {
 }
 
 function showTab(tab) {
+  if (activeTab === 'applications' && tab !== activeTab) clearIssuedApplicationKey();
   activeTab = tab;
   for (const section of document.querySelectorAll('.tab')) section.hidden = !canView(section.id) || section.id !== tab;
   for (const button of document.querySelectorAll('[data-tab]')) {
@@ -982,6 +983,7 @@ function resetSession() {
   profileSelection.clear();
   lastPlan = undefined;
   legacyPreview = undefined;
+  resetApplications();
   byId('cancel').disabled = true;
   for (const id of ['nodes', 'instances', 'packs', 'requests', 'hardware', 'benchmarks', 'timeline-events', 'batch-results', 'result', 'result-meta', 'usage', 'usage-range',
     'usage-ledger', 'usage-ledger-range', 'usage-ledger-detail', 'profile-chart', 'profile-engine', 'profile-device']) {
@@ -1024,6 +1026,7 @@ for (const button of document.querySelectorAll('[data-tab]')) {
     if (!canView(activeTab)) return;
     if (activeTab === 'operations') await metrics();
     if (activeTab === 'capacity') await capacity();
+    if (activeTab === 'applications') await refreshApplications();
     if (activeTab === 'overview' || activeTab === 'release') await overview();
   }));
 }
@@ -1040,6 +1043,7 @@ eventAction('connect', 'submit', async () => {
   notice('连接成功');
   if (canView(activeTab) && activeTab === 'operations') await metrics();
   if (canView(activeTab) && activeTab === 'capacity') await capacity();
+  if (canView(activeTab) && activeTab === 'applications') await refreshApplications();
   if (canView(activeTab) && (activeTab === 'overview' || activeTab === 'release')) await overview();
 });
 eventAction('reload', 'click', overview);
@@ -1399,7 +1403,7 @@ function inferenceDetails(model, version, stream, reservation, response) {
   byId('result-meta').replaceChildren(facts(details.filter(([, value]) => value != null)));
 }
 
-async function readStream(response, measure, signal) {
+async function readStream(response, measure, signal, target = 'result') {
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
   let pending = '';
   let finished = false;
@@ -1422,7 +1426,7 @@ async function readStream(response, measure, signal) {
           if (failed) throw new Error('生成中断 / ' + (item.type ?? '未知原因'));
           if (item.error) throw new Error(item.error.message ?? '生成端中断');
           const text = item.choices?.[0]?.delta?.content;
-          if (text) byId('result').append(text);
+          if (text) byId(target).append(text);
           measure(item.usage);
         }
       }

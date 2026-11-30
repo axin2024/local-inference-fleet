@@ -68,7 +68,7 @@ func (s *Store) CapacityOverview(ctx context.Context, i Identity) (CapacityOverv
 	if err != nil {
 		return result, err
 	}
-	result.Reservations, err = s.capacityReservations(ctx, i.Tenant)
+	result.Reservations, err = s.capacityReservations(ctx, i)
 	if err != nil {
 		return result, err
 	}
@@ -163,8 +163,13 @@ func (s *Store) capacityActions(ctx context.Context, tenant string) ([]ScalingAc
 	return values, rows.Err()
 }
 
-func (s *Store) capacityReservations(ctx context.Context, tenant string) ([]Reservation, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT `+reservationColumns+` FROM inference_reservations WHERE tenant=? ORDER BY created_at DESC,id LIMIT 100`, tenant)
+func (s *Store) capacityReservations(ctx context.Context, i Identity) ([]Reservation, error) {
+	query, args := "SELECT "+reservationColumns+" FROM inference_reservations r WHERE r.tenant=?", []any{i.Tenant}
+	if i.Role == "operator" {
+		query += " AND " + applicationActorFilter
+		args = append(args, i.Actor)
+	}
+	rows, err := s.db.QueryContext(ctx, query+" ORDER BY r.created_at DESC,r.id LIMIT 100", args...)
 	if err != nil {
 		return nil, err
 	}
