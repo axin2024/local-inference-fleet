@@ -8,6 +8,22 @@ import (
 )
 
 func (s *Server) applicationRoutes(mux *http.ServeMux) {
+	s.classificationRoutes(mux)
+	// A 4 MiB JSONL string can use six wire bytes per escaped character.
+	const uploadLimit = (4<<20)*6 + (64 << 10)
+	mux.HandleFunc("POST /v1/batch-jobs/preview", s.authenticate(mutateLimit(uploadLimit, func(r *http.Request, i fleet.Identity, input fleet.ClassificationInput) (fleet.ClassificationJob, error) {
+		return s.store.SubmitClassification(r.Context(), i, "", input, false)
+	}), s.store.IdentifyInference))
+	mux.HandleFunc("POST /v1/batch-jobs", s.authenticate(mutateLimit(uploadLimit, func(r *http.Request, i fleet.Identity, input struct {
+		fleet.ClassificationInput
+		AcceptValid bool `json:"submit_valid_rows"`
+	}) (fleet.ClassificationJob, error) {
+		key := r.Header.Get("X-Request-ID")
+		if key == "" {
+			return fleet.ClassificationJob{}, fleet.ErrInvalid
+		}
+		return s.store.SubmitClassification(r.Context(), i, key, input.ClassificationInput, input.AcceptValid)
+	}), s.store.IdentifyInference))
 	mux.HandleFunc("GET /api/applications", s.auth(read(s.store.Applications)))
 	mux.HandleFunc("POST /api/applications", s.auth(mutate(func(r *http.Request, i fleet.Identity, app fleet.Application) (fleet.Application, error) {
 		return s.store.SaveApplication(r.Context(), i, app)

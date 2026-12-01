@@ -51,11 +51,20 @@ func TestMySQLApplicationInference(t *testing.T) {
 
 	entered, release := make(chan struct{}), make(chan struct{})
 	var once sync.Once
+	batchEngine := newClassificationFixture()
 	resume := func() { once.Do(func() { close(release) }) }
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var chat Chat
-		if r.URL.Path != "/dispatch" || r.Header.Get("X-Fleet-Permit") == "" || json.NewDecoder(r.Body).Decode(&chat) != nil || len(chat.Messages) != 1 {
+		if r.URL.Path != "/dispatch" || r.Header.Get("X-Fleet-Permit") == "" || json.NewDecoder(r.Body).Decode(&chat) != nil {
 			http.Error(w, "unexpected engine call", http.StatusBadRequest)
+			return
+		}
+		if chat.Model == "classify" {
+			batchEngine.serve(w, r, chat)
+			return
+		}
+		if len(chat.Messages) != 1 {
+			http.Error(w, "expected one message", 400)
 			return
 		}
 		if !chat.Stream {
@@ -86,7 +95,7 @@ func TestMySQLApplicationInference(t *testing.T) {
 
 	hardware := fleet.Hardware{Engine: "test-engine", Device: "Fixture CPU", RAM: 2 << 30, Disk: 3 << 30}
 	const session = "12121212121212121212121212121212"
-	install := func(model, version, poolName, nodeName string) (fleet.Pack, fleet.CapacityPool, fleet.Instance) {
+	install := func(model, version, poolName, nodeName string, slots int) (fleet.Pack, fleet.CapacityPool, fleet.Instance) {
 		t.Helper()
 		configured, err := store.ConfigureNode(ctx, admin, nodeName, upstream.URL, 0)
 		check(err)
@@ -95,12 +104,20 @@ func TestMySQLApplicationInference(t *testing.T) {
 		checksum := warehouse.Digest([]byte(model))
 		pack, err := store.RegisterPack(ctx, admin, warehouse.Manifest{
 			Schema: 1, Model: model, Version: version, License: "Apache-2.0", Quantization: "Q4", Entry: "model.gguf", MaxContext: 2048,
-			Resources: warehouse.Resource{CPUAllowed: true, RAMBytes: 128 << 20, KVPerToken: 4096, Slots: 1},
+			Resources: warehouse.Resource{CPUAllowed: true, RAMBytes: 128 << 20, KVPerToken: 4096, Slots: slots},
 			Health:    warehouse.Probe{Prompt: "Reply 4", Contains: "4", TimeoutMS: 3000},
 			Files:     []warehouse.Artifact{{Name: "model.gguf", Bytes: 64, SHA256: checksum, Chunks: []string{checksum}}},
 		})
 		check(err)
-		pool, err := store.PutPool(ctx, admin, fleet.CapacityPool{Name: poolName, Pack: pack.Digest, Engine: hardware.Engine,
+		profileID := ""
+		if slots > 1 {
+			now := time.Now()
+			ms, rate := 10, 12.0
+			profile, err := store.RecordProfile(ctx, admin, fleet.CapacityProfile{Source: "measured", Pack: pack.Digest, Engine: hardware.Engine, Device: hardware.Device, Slots: slots, Samples: 3, Fixture: checksum, MeasuredAt: &now, ColdMS: &ms, WarmMS: &ms, PrefillTPS: &rate, DecodeTPS: &rate})
+			check(err)
+			profileID = profile.ID
+		}
+		pool, err := store.PutPool(ctx, admin, fleet.CapacityPool{Name: poolName, Pack: pack.Digest, Engine: hardware.Engine, Profile: profileID,
 			Domain: "local", Nodes: []string{nodeName}, AllowCPU: true, Min: 1, Max: 1, WindowMS: 1000, CooldownMS: 2000, MaxContext: 2048,
 			Tariff: fleet.Tariff{Revision: 1, InputMicros: 1000000, OutputMicros: 1000000}})
 		check(err)
@@ -113,8 +130,8 @@ func TestMySQLApplicationInference(t *testing.T) {
 			From: "loading", To: "ready", ProbeMS: &probe, Engine: hardware.Engine}))
 		return pack, pool, instance
 	}
-	primary, primaryPool, primaryInstance := install("m1", "m1-build-7", "primary", "primary")
-	alt, altPool, _ := install("m2", "m2-build-3", "secondary", "secondary")
+	primary, primaryPool, primaryInstance := install("m1", "m1-build-7", "primary", "primary", 1)
+	alt, altPool, _ := install("m2", "m2-build-3", "secondary", "secondary", 1)
 	approval, err := store.ApproveSubstitution(ctx, admin, fleet.Evaluation{Primary: primary.Digest, Alternate: alt.Digest, Task: "chat", Domain: "local",
 		Report: warehouse.Digest([]byte("fixed fixture")), Samples: 20, PrimaryBPS: 9800, AlternateBPS: 9600, MinBPS: 9000})
 	check(err)
@@ -154,6 +171,9 @@ func TestMySQLApplicationInference(t *testing.T) {
 	const path = "/api/applications/support"
 	var first fleet.ApplicationGrant
 	send("POST", path+"/keys", adminGrant.Token, `{"lifetime_hours":2}`, 200, &first)
+	t.Run("classification batch submission", func(t *testing.T) {
+		testClassificationSubmission(t, api, first.Token, primaryPool, dsn)
+	})
 	send("GET", "/api/applications", first.Token, "", 401, nil)
 	send("GET", path+"/budget", outsideGrant.Token, "", 404, nil)
 	send("GET", path+"/requests", observerGrant.Token, "", 404, nil)
@@ -326,4 +346,10 @@ func TestMySQLApplicationInference(t *testing.T) {
 	legacy := drain(call(legacyGrant.Token, "legacy", "m2", "test", false), 200, "fixture result")
 	send("GET", "/api/requests/"+legacy, adminGrant.Token, "", 200, nil)
 	send("GET", "/api/requests/"+alternate, observerGrant.Token, "", 404, nil)
+	t.Run("classification lifecycle", func(t *testing.T) {
+		_, pool, instance := install("classify", "release-5", "classification", "classification", 4)
+		testClassificationLifecycle(t, api, store, admin, adminGrant.Token, db, pool, batchEngine, func() error {
+			return store.Heartbeat(ctx, fleet.Identity{Tenant: admin.Tenant, Role: "node", Actor: "classification"}, instance.Epoch, session, hardware)
+		})
+	})
 }

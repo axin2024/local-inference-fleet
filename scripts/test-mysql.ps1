@@ -1,6 +1,6 @@
 param(
     [Parameter(Mandatory)][string]$MySQLBin,
-    [ValidateSet('Integration','Engine','Capacity','Upgrade','Nodes')][string]$Scenario = 'Integration',
+    [ValidateSet('Integration','Engine','Capacity','Classification','Upgrade','Nodes')][string]$Scenario = 'Integration',
     [string]$Model,
     [string]$Candidate,
     [string]$Engine,
@@ -93,6 +93,10 @@ GRANT ALL ON fleet_restore.* TO 'fleet_test'@'127.0.0.1';
         } elseif ($Scenario -eq 'Nodes') {
             go test -count=1 -timeout 2m -v ./internal/api -run '^TestMySQLNodeWorkbench$'
             if ($LASTEXITCODE -ne 0) { throw 'Fleet nodes browser test failed.' }
+        } elseif ($Scenario -eq 'Classification') {
+            if (!$Engine -or !$Model -or !$EngineVersion -or !$Evidence) { throw 'Classification requires Engine, EngineVersion, Model and Evidence.' }
+            python (Join-Path $PSScriptRoot 'classification-engine.py') --fixture $fixture --engine $Engine --engine-version $EngineVersion --model $Model --evidence $Evidence --device $Device
+            if ($LASTEXITCODE -ne 0) { throw 'Batch classification engine checks failed.' }
         } elseif ($Scenario -in 'Engine','Capacity') {
             if (!$Engine -or !$Model -or !$Candidate -or !$EngineVersion -or !$Evidence) {
                 throw 'Engine scenario requires Engine, EngineVersion, Model, Candidate and Evidence.'

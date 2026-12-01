@@ -1,0 +1,620 @@
+{
+  "backend": "local HTTP protocol fixture",
+  "checkpoint_success": 40,
+  "final_counts": {
+    "failed": 0,
+    "pending": 0,
+    "running": 0,
+    "succeeded": 98
+  },
+  "first_pass_success": 95,
+  "job": "cdfa2939ce272f0a1361bec3dfd61708",
+  "quality": {
+    "sample": 20,
+    "schema_valid": 20,
+    "correct": 18,
+    "accuracy": 0.9,
+    "errors_by_reference": {
+      "yes": 2
+    },
+    "mismatches": [
+      {
+        "line": 4,
+        "key": "k4",
+        "input": "sample 4",
+        "expected": "yes",
+        "actual": "no",
+        "state": "succeeded",
+        "model_version": "release-5",
+        "pack": "ccd77d50bacb65e5d96b1ed4776cc44576911932bdad94fa5d93466bc506d8b4"
+      },
+      {
+        "line": 5,
+        "key": "k5",
+        "input": "sample 5",
+        "expected": "yes",
+        "actual": "no",
+        "state": "succeeded",
+        "model_version": "release-5",
+        "pack": "ccd77d50bacb65e5d96b1ed4776cc44576911932bdad94fa5d93466bc506d8b4"
+      }
+    ]
+  },
+  "retried": 3,
+  "traffic": {
+    "totals": [
+      {
+        "traffic": "batch",
+        "requests": 102,
+        "failed": 4,
+        "unmetered_failures": 4,
+        "charged_tokens": 700,
+        "charge_micros": 700,
+        "mean_queue_ms": 16.8360098,
+        "mean_first_token_ms": null,
+        "mean_total_ms": 74.33936275
+      },
+      {
+        "traffic": "online",
+        "requests": 10,
+        "failed": 0,
+        "unmetered_failures": 0,
+        "charged_tokens": 300,
+        "charge_micros": 300,
+        "mean_queue_ms": 14.4539,
+        "mean_first_token_ms": null,
+        "mean_total_ms": 23.6018
+      }
+    ],
+    "last_minute_utc": [
+      {
+        "utc": "2026-12-01T04:33:12Z",
+        "online_queued": 0,
+        "batch_queued": 0,
+        "batch_running": 0,
+        "online_finished": 0,
+        "online_failed": 0,
+        "online_mean_total_ms": null
+      },
+      {
+        "utc": "2026-12-01T04:33:13Z",
+        "online_queued": 0,
+        "batch_queued": 0,
+        "batch_running": 0,
+        "online_finished": 0,
+        "online_failed": 0,
+        "online_mean_total_ms": null
+      },
+      {
+        "utc": "2026-12-01T04:33:14Z",
+        "online_queued": 0,
+        "batch_queued": 0,
+        "batch_running": 0,
+        "online_finished": 0,
+        "online_failed": 0,
+        "online_mean_total_ms": null
+      },
+      {
+        "utc": "2026-12-01T04:33:15Z",
+        "online_queued": 0,
+        "batch_queued": 0,
+        "batch_running": 0,
+        "online_finished": 0,
+        "online_failed": 0,
+        "online_mean_total_ms": null
+      },
+      {
+        "utc": "2026-12-01T04:33:16Z",
+        "online_queued": 0,
+        "batch_queued": 0,
+        "batch_running": 0,
+        "online_finished": 0,
+        "online_failed": 0,
+        "online_mean_total_ms": null
+      },
+      {
+        "utc": "2026-12-01T04:33:17Z",
+        "online_queued": 0,
+        "batch_queued": 0,
+        "batch_running": 0,
+        "online_finished": 0,
+        "online_failed": 0,
+        "online_mean_total_ms": null
+      },
+      {
+        "utc": "2026-12-01T04:33:18Z",
+        "online_queued": 0,
+        "batch_queued": 0,
+        "batch_running": 0,
+        "online_finished": 0,
+        "online_failed": 0,
+        "online_mean_total_ms": null
+      },
+      {
+        "utc": "2026-12-01T04:33:19Z",
+        "online_queued": 0,
+        "batch_queued": 0,
+        "batch_running": 0,
+        "online_finished": 0,
+        "online_failed": 0,
+        "online_mean_total_ms": null
+      },
+      {
+        "utc": "2026-12-01T04:33:20Z",
+        "online_queued": 0,
+        "batch_queued": 0,
+        "batch_running": 0,
+        "online_finished": 0,
+        "online_failed": 0,
+        "online_mean_total_ms": null
+      },
+      {
+        "utc": "2026-12-01T04:33:21Z",
+        "online_queued": 0,
+        "batch_queued": 0,
+        "batch_running": 0,
+        "online_finished": 0,
+        "online_failed": 0,
+        "online_mean_total_ms": null
+      },
+      {
+        "utc": "2026-12-01T04:33:22Z",
+        "online_queued": 0,
+        "batch_queued": 0,
+        "batch_running": 0,
+        "online_finished": 0,
+        "online_failed": 0,
+        "online_mean_total_ms": null
+      },
+      {
+        "utc": "2026-12-01T04:33:23Z",
+        "online_queued": 0,
+        "batch_queued": 0,
+        "batch_running": 0,
+        "online_finished": 0,
+        "online_failed": 0,
+        "online_mean_total_ms": null
+      },
+      {
+        "utc": "2026-12-01T04:33:24Z",
+        "online_queued": 0,
+        "batch_queued": 0,
+        "batch_running": 0,
+        "online_finished": 0,
+        "online_failed": 0,
+        "online_mean_total_ms": null
+      },
+      {
+        "utc": "2026-12-01T04:33:25Z",
+        "online_queued": 0,
+        "batch_queued": 0,
+        "batch_running": 0,
+        "online_finished": 0,
+        "online_failed": 0,
+        "online_mean_total_ms": null
+      },
+      {
+        "utc": "2026-12-01T04:33:26Z",
+        "online_queued": 0,
+        "batch_queued": 0,
+        "batch_running": 0,
+        "online_finished": 0,
+        "online_failed": 0,
+        "online_mean_total_ms": null
+      },
+      {
+        "utc": "2026-12-01T04:33:27Z",
+        "online_queued": 0,
+        "batch_queued": 0,
+        "batch_running": 0,
+        "online_finished": 0,
+        "online_failed": 0,
+        "online_mean_total_ms": null
+      },
+      {
+        "utc": "2026-12-01T04:33:28Z",
+        "online_queued": 0,
+        "batch_queued": 0,
+        "batch_running": 0,
+        "online_finished": 0,
+        "online_failed": 0,
+        "online_mean_total_ms": null
+      },
+      {
+        "utc": "2026-12-01T04:33:29Z",
+        "online_queued": 0,
+        "batch_queued": 0,
+        "batch_running": 0,
+        "online_finished": 0,
+        "online_failed": 0,
+        "online_mean_total_ms": null
+      },
+      {
+        "utc": "2026-12-01T04:33:30Z",
+        "online_queued": 0,
+        "batch_queued": 0,
+        "batch_running": 0,
+        "online_finished": 0,
+        "online_failed": 0,
+        "online_mean_total_ms": null
+      },
+      {
+        "utc": "2026-12-01T04:33:31Z",
+        "online_queued": 0,
+        "batch_queued": 0,
+        "batch_running": 0,
+        "online_finished": 0,
+        "online_failed": 0,
+        "online_mean_total_ms": null
+      },
+      {
+        "utc": "2026-12-01T04:33:32Z",
+        "online_queued": 0,
+        "batch_queued": 0,
+        "batch_running": 0,
+        "online_finished": 0,
+        "online_failed": 0,
+        "online_mean_total_ms": null
+      },
+      {
+        "utc": "2026-12-01T04:33:33Z",
+        "online_queued": 0,
+        "batch_queued": 0,
+        "batch_running": 0,
+        "online_finished": 0,
+        "online_failed": 0,
+        "online_mean_total_ms": null
+      },
+      {
+        "utc": "2026-12-01T04:33:34Z",
+        "online_queued": 0,
+        "batch_queued": 0,
+        "batch_running": 0,
+        "online_finished": 0,
+        "online_failed": 0,
+        "online_mean_total_ms": null
+      },
+      {
+        "utc": "2026-12-01T04:33:35Z",
+        "online_queued": 0,
+        "batch_queued": 0,
+        "batch_running": 0,
+        "online_finished": 0,
+        "online_failed": 0,
+        "online_mean_total_ms": null
+      },
+      {
+        "utc": "2026-12-01T04:33:36Z",
+        "online_queued": 0,
+        "batch_queued": 0,
+        "batch_running": 0,
+        "online_finished": 0,
+        "online_failed": 0,
+        "online_mean_total_ms": null
+      },
+      {
+        "utc": "2026-12-01T04:33:37Z",
+        "online_queued": 0,
+        "batch_queued": 0,
+        "batch_running": 0,
+        "online_finished": 0,
+        "online_failed": 0,
+        "online_mean_total_ms": null
+      },
+      {
+        "utc": "2026-12-01T04:33:38Z",
+        "online_queued": 0,
+        "batch_queued": 0,
+        "batch_running": 0,
+        "online_finished": 0,
+        "online_failed": 0,
+        "online_mean_total_ms": null
+      },
+      {
+        "utc": "2026-12-01T04:33:39Z",
+        "online_queued": 0,
+        "batch_queued": 0,
+        "batch_running": 0,
+        "online_finished": 0,
+        "online_failed": 0,
+        "online_mean_total_ms": null
+      },
+      {
+        "utc": "2026-12-01T04:33:40Z",
+        "online_queued": 0,
+        "batch_queued": 0,
+        "batch_running": 0,
+        "online_finished": 0,
+        "online_failed": 0,
+        "online_mean_total_ms": null
+      },
+      {
+        "utc": "2026-12-01T04:33:41Z",
+        "online_queued": 0,
+        "batch_queued": 0,
+        "batch_running": 0,
+        "online_finished": 0,
+        "online_failed": 0,
+        "online_mean_total_ms": null
+      },
+      {
+        "utc": "2026-12-01T04:33:42Z",
+        "online_queued": 0,
+        "batch_queued": 0,
+        "batch_running": 0,
+        "online_finished": 0,
+        "online_failed": 0,
+        "online_mean_total_ms": null
+      },
+      {
+        "utc": "2026-12-01T04:33:43Z",
+        "online_queued": 0,
+        "batch_queued": 0,
+        "batch_running": 0,
+        "online_finished": 0,
+        "online_failed": 0,
+        "online_mean_total_ms": null
+      },
+      {
+        "utc": "2026-12-01T04:33:44Z",
+        "online_queued": 0,
+        "batch_queued": 0,
+        "batch_running": 0,
+        "online_finished": 0,
+        "online_failed": 0,
+        "online_mean_total_ms": null
+      },
+      {
+        "utc": "2026-12-01T04:33:45Z",
+        "online_queued": 0,
+        "batch_queued": 0,
+        "batch_running": 0,
+        "online_finished": 0,
+        "online_failed": 0,
+        "online_mean_total_ms": null
+      },
+      {
+        "utc": "2026-12-01T04:33:46Z",
+        "online_queued": 0,
+        "batch_queued": 0,
+        "batch_running": 0,
+        "online_finished": 0,
+        "online_failed": 0,
+        "online_mean_total_ms": null
+      },
+      {
+        "utc": "2026-12-01T04:33:47Z",
+        "online_queued": 0,
+        "batch_queued": 0,
+        "batch_running": 0,
+        "online_finished": 0,
+        "online_failed": 0,
+        "online_mean_total_ms": null
+      },
+      {
+        "utc": "2026-12-01T04:33:48Z",
+        "online_queued": 0,
+        "batch_queued": 0,
+        "batch_running": 0,
+        "online_finished": 0,
+        "online_failed": 0,
+        "online_mean_total_ms": null
+      },
+      {
+        "utc": "2026-12-01T04:33:49Z",
+        "online_queued": 0,
+        "batch_queued": 0,
+        "batch_running": 0,
+        "online_finished": 0,
+        "online_failed": 0,
+        "online_mean_total_ms": null
+      },
+      {
+        "utc": "2026-12-01T04:33:50Z",
+        "online_queued": 0,
+        "batch_queued": 0,
+        "batch_running": 0,
+        "online_finished": 0,
+        "online_failed": 0,
+        "online_mean_total_ms": null
+      },
+      {
+        "utc": "2026-12-01T04:33:51Z",
+        "online_queued": 0,
+        "batch_queued": 0,
+        "batch_running": 0,
+        "online_finished": 0,
+        "online_failed": 0,
+        "online_mean_total_ms": null
+      },
+      {
+        "utc": "2026-12-01T04:33:52Z",
+        "online_queued": 0,
+        "batch_queued": 0,
+        "batch_running": 0,
+        "online_finished": 0,
+        "online_failed": 0,
+        "online_mean_total_ms": null
+      },
+      {
+        "utc": "2026-12-01T04:33:53Z",
+        "online_queued": 0,
+        "batch_queued": 0,
+        "batch_running": 0,
+        "online_finished": 0,
+        "online_failed": 0,
+        "online_mean_total_ms": null
+      },
+      {
+        "utc": "2026-12-01T04:33:54Z",
+        "online_queued": 0,
+        "batch_queued": 0,
+        "batch_running": 0,
+        "online_finished": 0,
+        "online_failed": 0,
+        "online_mean_total_ms": null
+      },
+      {
+        "utc": "2026-12-01T04:33:55Z",
+        "online_queued": 0,
+        "batch_queued": 0,
+        "batch_running": 0,
+        "online_finished": 0,
+        "online_failed": 0,
+        "online_mean_total_ms": null
+      },
+      {
+        "utc": "2026-12-01T04:33:56Z",
+        "online_queued": 0,
+        "batch_queued": 0,
+        "batch_running": 0,
+        "online_finished": 0,
+        "online_failed": 0,
+        "online_mean_total_ms": null
+      },
+      {
+        "utc": "2026-12-01T04:33:57Z",
+        "online_queued": 0,
+        "batch_queued": 0,
+        "batch_running": 0,
+        "online_finished": 0,
+        "online_failed": 0,
+        "online_mean_total_ms": null
+      },
+      {
+        "utc": "2026-12-01T04:33:58Z",
+        "online_queued": 0,
+        "batch_queued": 0,
+        "batch_running": 0,
+        "online_finished": 0,
+        "online_failed": 0,
+        "online_mean_total_ms": null
+      },
+      {
+        "utc": "2026-12-01T04:33:59Z",
+        "online_queued": 0,
+        "batch_queued": 0,
+        "batch_running": 0,
+        "online_finished": 0,
+        "online_failed": 0,
+        "online_mean_total_ms": null
+      },
+      {
+        "utc": "2026-12-01T04:34:00Z",
+        "online_queued": 0,
+        "batch_queued": 0,
+        "batch_running": 0,
+        "online_finished": 1,
+        "online_failed": 0,
+        "online_mean_total_ms": 23.663
+      },
+      {
+        "utc": "2026-12-01T04:34:01Z",
+        "online_queued": 0,
+        "batch_queued": 0,
+        "batch_running": 2,
+        "online_finished": 4,
+        "online_failed": 0,
+        "online_mean_total_ms": 23.5165
+      },
+      {
+        "utc": "2026-12-01T04:34:02Z",
+        "online_queued": 0,
+        "batch_queued": 0,
+        "batch_running": 2,
+        "online_finished": 4,
+        "online_failed": 0,
+        "online_mean_total_ms": 23.857
+      },
+      {
+        "utc": "2026-12-01T04:34:03Z",
+        "online_queued": 0,
+        "batch_queued": 0,
+        "batch_running": 2,
+        "online_finished": 1,
+        "online_failed": 0,
+        "online_mean_total_ms": 22.861
+      },
+      {
+        "utc": "2026-12-01T04:34:04Z",
+        "online_queued": 0,
+        "batch_queued": 0,
+        "batch_running": 0,
+        "online_finished": 0,
+        "online_failed": 0,
+        "online_mean_total_ms": null
+      },
+      {
+        "utc": "2026-12-01T04:34:05Z",
+        "online_queued": 0,
+        "batch_queued": 0,
+        "batch_running": 0,
+        "online_finished": 0,
+        "online_failed": 0,
+        "online_mean_total_ms": null
+      },
+      {
+        "utc": "2026-12-01T04:34:06Z",
+        "online_queued": 0,
+        "batch_queued": 0,
+        "batch_running": 0,
+        "online_finished": 0,
+        "online_failed": 0,
+        "online_mean_total_ms": null
+      },
+      {
+        "utc": "2026-12-01T04:34:07Z",
+        "online_queued": 0,
+        "batch_queued": 0,
+        "batch_running": 0,
+        "online_finished": 0,
+        "online_failed": 0,
+        "online_mean_total_ms": null
+      },
+      {
+        "utc": "2026-12-01T04:34:08Z",
+        "online_queued": 0,
+        "batch_queued": 0,
+        "batch_running": 0,
+        "online_finished": 0,
+        "online_failed": 0,
+        "online_mean_total_ms": null
+      },
+      {
+        "utc": "2026-12-01T04:34:09Z",
+        "online_queued": 0,
+        "batch_queued": 0,
+        "batch_running": 0,
+        "online_finished": 0,
+        "online_failed": 0,
+        "online_mean_total_ms": null
+      },
+      {
+        "utc": "2026-12-01T04:34:10Z",
+        "online_queued": 0,
+        "batch_queued": 0,
+        "batch_running": 0,
+        "online_finished": 0,
+        "online_failed": 0,
+        "online_mean_total_ms": null
+      },
+      {
+        "utc": "2026-12-01T04:34:11Z",
+        "online_queued": 0,
+        "batch_queued": 0,
+        "batch_running": 0,
+        "online_finished": 0,
+        "online_failed": 0,
+        "online_mean_total_ms": null
+      }
+    ],
+    "current_hardware": [
+      {
+        "node": "classification",
+        "device": "Fixture CPU",
+        "engine": "test-engine",
+        "slots": 4
+      }
+    ]
+  }
+}

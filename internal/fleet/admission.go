@@ -225,6 +225,9 @@ func (s *Store) Bind(ctx context.Context, i Identity, id string) (Assignment, er
 			return Assignment{}, err
 		}
 		var active int
+		if err := checkClassificationDispatch(ctx, tx, i, id); err != nil {
+			return Assignment{}, err
+		}
 		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM inference_requests WHERE tenant=? AND state='bound'`, i.Tenant).Scan(&active); err != nil {
 			return Assignment{}, err
 		}

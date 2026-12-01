@@ -43,6 +43,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /fleet.css", asset("fleet.css", "text/css; charset=utf-8"))
 	mux.HandleFunc("GET /fleet.js", asset("fleet.js", "text/javascript; charset=utf-8"))
 	mux.HandleFunc("GET /applications.js", asset("applications.js", "text/javascript; charset=utf-8"))
+	mux.HandleFunc("GET /classification.js", asset("classification.js", "text/javascript; charset=utf-8"))
 	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, r *http.Request) {
 		if err := s.store.Ready(r.Context()); err != nil {
 			writeError(w, http.StatusServiceUnavailable, "database-unavailable", "Database and schema are required.")
@@ -260,9 +261,12 @@ func read[T any](call func(context.Context, fleet.Identity) (T, error)) handler 
 }
 
 func mutate[T any, R any](call func(*http.Request, fleet.Identity, T) (R, error)) handler {
+	return mutateLimit(bodyLimit, call)
+}
+func mutateLimit[T any, R any](limit int64, call func(*http.Request, fleet.Identity, T) (R, error)) handler {
 	return func(w http.ResponseWriter, r *http.Request, i fleet.Identity) {
 		var input T
-		if err := readJSON(w, r, &input); err != nil {
+		if err := readLimitedJSON(w, r, &input, limit); err != nil {
 			problem(w, err)
 			return
 		}
@@ -272,11 +276,14 @@ func mutate[T any, R any](call func(*http.Request, fleet.Identity, T) (R, error)
 }
 
 func readJSON(w http.ResponseWriter, r *http.Request, to any) error {
+	return readLimitedJSON(w, r, to, bodyLimit)
+}
+func readLimitedJSON(w http.ResponseWriter, r *http.Request, to any, limit int64) error {
 	media, _, _ := strings.Cut(r.Header.Get("Content-Type"), ";")
 	if !strings.EqualFold(strings.TrimSpace(media), "application/json") {
 		return fmt.Errorf("%w: use application/json", fleet.ErrInvalid)
 	}
-	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, bodyLimit))
+	data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
 	if err != nil || !utf8.Valid(data) {
 		return fmt.Errorf("%w: body exceeds limit or is not UTF-8", fleet.ErrInvalid)
 	}

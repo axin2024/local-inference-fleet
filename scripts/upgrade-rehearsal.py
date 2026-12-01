@@ -166,10 +166,79 @@ def run(args):
             check(json.load(response)["choices"][0]["message"]["content"] == "4", "old HTTP result changed")
         before = wait_until("previous binary request settlement", lambda: receipt(old_origin, request_id, app))
         check(before["state"] == "completed" and before["generated_tokens"] == 1, "old receipt was never committed")
+        if previous_schema == 9:
+            migration_path = "/api/capacity/legacy-routes/upgrade-fixture"
+            preview = api(old_origin, migration_path, admin, {"transfer_domain": "local"})
+            adopted = api(old_origin, migration_path, admin, {"transfer_domain": "local", "preview_sha256": preview["preview_sha256"]})
+            adopted_pool = adopted["fixed_pools"][0]["configuration"]["pool"]
+            api(old_origin, "/api/capacity/classes/history", admin, {"enabled": True, "priority": "interactive", "max_queue_ms": 15000,
+                "target_ttft_ms": 1000, "input_budget": 4096, "output_budget": 256, "transfer_domain": "local",
+                "pools": [adopted_pool], "applications": ["history", "app"]})
+            api(old_origin, "/api/applications", admin, {"app": "history", "owner": "operator", "service_class": "history",
+                "models": ["upgrade-fixture"], "requests_per_minute": 30, "monthly_tokens": 1000})
+            managed = api(old_origin, "/api/applications/history/keys", admin, {"lifetime_hours": 1})
+            revoked = api(old_origin, "/api/applications/history/keys", admin, {"lifetime_hours": 1})
+            with urllib.request.urlopen(urllib.request.Request(old_origin + "/api/applications/history/keys/" + revoked["id"],
+                    method="DELETE", headers={"Authorization": "Bearer " + admin}), timeout=10):
+                pass
+            with fetch(old_origin, chat_path, managed["token"], chat, {"X-Request-ID": "old-managed"}) as response:
+                old_managed_id = response.headers["X-Fleet-Request"]
+                check(json.load(response)["choices"][0]["message"]["content"] == "4", "managed receipt missing")
+            budget_path = "/api/applications/history/budget"
+            wait_until("V4 managed settlement", lambda: api(old_origin, budget_path, admin)["settled_tokens"] == 10)
+            deadline = datetime.now(timezone.utc) + timedelta(seconds=150)
+            pending = api(old_origin, "/inference/reservations", app, {"service_class": "history", "model": "upgrade-fixture",
+                "input_tokens": 128, "max_output_tokens": 8, "deadline": deadline.isoformat(), "allowed_fallbacks": []},
+                {"Idempotency-Key": "unfinished-v4"})
+            check(pending["state"] == "reserved", "missing V4 reservation")
+            close_process(legacy_control)
+            backup = root / "v4.sql"
+            with backup.open("wb") as stream:
+                subprocess.run([str(dump), *sql_options, "--single-transaction", "--hex-blob", "--no-tablespaces", "fleet_test"],
+                               stdout=stream, check=True, timeout=60)
+            with backup.open("rb") as stream:
+                subprocess.run([str(mysql), *sql_options, "--database=fleet_restore"], stdin=stream, check=True, timeout=60)
+            check(sql("fleet_restore", "SELECT version FROM schema_migrations") == "9", "backup must originate from V4")
+            restored_registry = root / "restored-registry"
+            shutil.copytree(registry, restored_registry)
+            for db_name, dsn, depot in (("fleet_test", source_dsn, registry), ("fleet_restore", restore_dsn, restored_registry)):
+                cli(current, "migrate", extra={"FLEET_MYSQL_DSN": dsn})
+                check(sql(db_name, "SELECT version FROM schema_migrations") == "12", "V5 migration incomplete")
+                control, origin = serve(current, depot, dsn)
+                heartbeat(origin)
+                old_record = api(origin, "/api/requests/" + request_id, app)
+                check(old_record["id"] == request_id and old_record["instance"] == item["id"] and old_record["pack"] == pack
+                      and old_record["generated_tokens"] == before["generated_tokens"], "historical binding changed")
+                check(api(origin, budget_path, admin)["settled_tokens"] == 10, "old application balance changed")
+                try:
+                    request = urllib.request.Request(origin + chat_path, method="POST",
+                                                     headers={"Authorization": "Bearer " + revoked["token"]})
+                    with urllib.request.urlopen(request, timeout=10):
+                        pass
+                    raise RuntimeError("revoked V4 credential could dispatch")
+                except urllib.error.HTTPError as error:
+                    check(error.code == 401, "revocation response changed")
+                    error.close()
+                check(sql(db_name, "SELECT COUNT(*) FROM fleet_app_requests WHERE request_id='" + old_managed_id +
+                          "' AND key_id='" + managed["id"] + "' AND charged_tokens=10") == "1", "managed attribution changed")
+                pending_id = pending["reservation_id"]
+                check(api(origin, "/inference/reservations/" + pending_id, app)["state"] == "reserved", "unfinished task lost")
+                with fetch(origin, chat_path, app, chat, {"X-Fleet-Reservation": pending_id, "X-Request-ID": "finish-v4"}) as done:
+                    check(json.load(done)["choices"][0]["message"]["content"] == "4", "V4 task could not finish")
+                wait_until("resumed V4 settlement", lambda: api(origin, "/inference/reservations/" + pending_id, app)["state"] == "released")
+                close_process(control)
+            evidence = {"previous_binary": previous_version, "before_schema": 9, "after_schema": 12, "restore_schema": 12,
+                        "backup_sha256": hashlib.sha256(backup.read_bytes()).hexdigest(), "pack": pack, "instance": item["id"],
+                        "legacy_request": request_id, "managed_request": old_managed_id, "charged_tokens": 10,
+                        "revoked_key_http": 401, "resumed_reservation": pending_id, "copies_verified": ["source", "restored"]}
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_text(json.dumps(evidence, indent=2) + "\n", encoding="utf-8")
+            print(json.dumps(evidence))
+            return
         close_process(legacy_control)
         cli(current, "migrate")
         schema = sql("fleet_test", "SELECT version FROM schema_migrations")
-        check(schema == "9", "current schema migration incomplete")
+        check(schema == "12", "current schema migration incomplete")
         latest_control, origin = serve(current, registry, source_dsn)
 
         def verify(origin):

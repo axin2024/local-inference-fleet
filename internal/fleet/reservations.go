@@ -13,14 +13,16 @@ import (
 )
 
 type ReservationInput struct {
-	Class       string    `json:"service_class"`
-	Model       string    `json:"model"`
-	Task        string    `json:"task,omitempty"`
-	InputTokens int       `json:"input_tokens,omitempty"`
-	MaxOutput   int       `json:"max_output_tokens"`
-	Deadline    time.Time `json:"deadline"`
-	Fallbacks   []string  `json:"allowed_fallbacks"`
-	RetryOf     string    `json:"retry_of,omitempty"`
+	pinnedPool     string
+	pinnedRevision uint64
+	Class          string    `json:"service_class"`
+	Model          string    `json:"model"`
+	Task           string    `json:"task,omitempty"`
+	InputTokens    int       `json:"input_tokens,omitempty"`
+	MaxOutput      int       `json:"max_output_tokens"`
+	Deadline       time.Time `json:"deadline"`
+	Fallbacks      []string  `json:"allowed_fallbacks"`
+	RetryOf        string    `json:"retry_of,omitempty"`
 }
 
 type Reservation struct {
@@ -225,7 +227,10 @@ func reserve(ctx context.Context, tx *sql.Tx, i Identity, quota int, key string,
 	pools := make([]CapacityPool, 0, len(c.Pools))
 	var primary CapacityPool
 	for _, name := range c.Pools {
-		pool, err := fetchPool(ctx, tx, i.Tenant, name, 0)
+		if input.pinnedPool != "" && input.pinnedPool != name {
+			continue
+		}
+		pool, err := fetchPool(ctx, tx, i.Tenant, name, input.pinnedRevision)
 		if err != nil {
 			return Reservation{}, err
 		}

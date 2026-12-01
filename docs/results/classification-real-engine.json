@@ -1,0 +1,68 @@
+{
+  "platform": "Windows-11-10.0.26200-SP0",
+  "cpu": "Intel64 Family 6 Model 170 Stepping 4, GenuineIntel",
+  "logical_cpus": 22,
+  "threads_per_engine": 4,
+  "engine": "b12686",
+  "mode": "live-local-engine",
+  "job": "56ff6bcb4246fcdd4ffa8346903dc03f",
+  "model_sha256": "74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db",
+  "results": [
+    {
+      "line": 1,
+      "key": "0",
+      "state": "succeeded",
+      "attempt": 1,
+      "label": "positive",
+      "pack": "79eaec7ef591a4715645fc047ab7683d6b017cf5fa53b9835021b528e8d210f5",
+      "model_version": "q4_k_m",
+      "request": "4d95dac1797775f2c7ad8b4a654afe72"
+    },
+    {
+      "line": 2,
+      "key": "1",
+      "state": "succeeded",
+      "attempt": 1,
+      "label": "negative",
+      "pack": "79eaec7ef591a4715645fc047ab7683d6b017cf5fa53b9835021b528e8d210f5",
+      "model_version": "q4_k_m",
+      "request": "606b2ddd9f9fe31bf2e8f5aed7b2aac9"
+    },
+    {
+      "line": 3,
+      "key": "2",
+      "state": "pending",
+      "attempt": 0
+    }
+  ],
+  "totals": [
+    {
+      "traffic": "batch",
+      "requests": 2,
+      "failed": 0,
+      "unmetered_failures": 0,
+      "charged_tokens": 115,
+      "charge_micros": 115,
+      "mean_queue_ms": 23.0505,
+      "mean_first_token_ms": null,
+      "mean_total_ms": 261.7885
+    }
+  ],
+  "hardware": [
+    {
+      "node": "cpu",
+      "device": "Local CPU",
+      "engine": "b12686",
+      "slots": 1
+    }
+  ],
+  "paused_counts": {
+    "failed": 0,
+    "pending": 2,
+    "running": 0,
+    "succeeded": 1
+  },
+  "revoked_dispatch_http": 401,
+  "revoked_download_http": 401,
+  "settled_after_revocation": 115
+}

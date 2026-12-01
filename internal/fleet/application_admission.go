@@ -18,6 +18,14 @@ type ApplicationRejection struct {
 func (r *ApplicationRejection) Error() string { return r.Reason }
 
 func (s *Store) AdmitApplication(ctx context.Context, i Identity, x Submission) (Request, error) {
+	return s.admitApplication(ctx, i, x, nil)
+}
+
+func (s *Store) AdmitClassification(ctx context.Context, i Identity, x Submission, claim ClassificationClaim) (Request, error) {
+	return s.admitApplication(ctx, i, x, &claim)
+}
+
+func (s *Store) admitApplication(ctx context.Context, i Identity, x Submission, claim *ClassificationClaim) (Request, error) {
 	if !i.ManagedApplication() || !i.Can("application") {
 		return Request{}, ErrDenied
 	}
@@ -32,6 +40,19 @@ func (s *Store) AdmitApplication(ctx context.Context, i Identity, x Submission) 
 			return Request{}, err
 		}
 		var now time.Time
+		if claim != nil {
+			spec, err := classificationSpecFor(ctx, tx, i, claim.Job)
+			if err != nil {
+				return Request{}, err
+			}
+			if spec.state != "queued" || x.Model != spec.pool.Model || x.Deduplication != claim.RequestKey() {
+				return Request{}, ErrConflict
+			}
+			if err = requireCurrentClaim(ctx, tx, i.Tenant, *claim); err != nil {
+				return Request{}, err
+			}
+			claim.Pool = spec.pool
+		}
 		err = tx.QueryRowContext(ctx, "SELECT UTC_TIMESTAMP(6) FROM fleet_app_keys WHERE tenant=? AND app=? AND id=? AND revoked_at IS NULL AND expires_at>UTC_TIMESTAMP(6)",
 			i.Tenant, i.application, i.keyID).Scan(&now)
 		if errors.Is(err, sql.ErrNoRows) {
@@ -61,8 +82,15 @@ func (s *Store) AdmitApplication(ctx context.Context, i Identity, x Submission) 
 		}
 		deadline := now.Add(x.Timeout)
 		period := monthStart(now)
+		link := func(entry Request, err error) (Request, error) {
+			if err != nil || claim == nil {
+				return entry, err
+			}
+			_, err = tx.ExecContext(ctx, "UPDATE classification_attempts SET request_id=? WHERE tenant=? AND job=? AND line_number=? AND attempt=?", entry.ID, i.Tenant, claim.Job, claim.Line, claim.Attempt)
+			return entry, err
+		}
 		reject := func(reason string) (Request, error) {
-			return recordApplicationRejection(ctx, tx, i, x, period, deadline, reason)
+			return link(recordApplicationRejection(ctx, tx, i, x, period, deadline, reason))
 		}
 		if !slices.Contains(app.Models, x.Model) {
 			return reject("application-model-not-allowed")
@@ -86,6 +114,10 @@ func (s *Store) AdmitApplication(ctx context.Context, i Identity, x Submission) 
 		input := ReservationInput{Class: app.Class, Model: x.Model, Task: "chat",
 			InputTokens: x.Context, MaxOutput: x.MaxTokens, Deadline: deadline,
 			Fallbacks: slices.DeleteFunc(slices.Clone(app.Models), func(model string) bool { return model == x.Model })}
+		if claim != nil {
+			input.pinnedPool, input.pinnedRevision = claim.Pool.Name, claim.Pool.Revision
+			input.Fallbacks = []string{}
+		}
 		r, err := reserve(ctx, tx, i, quota, x.Deduplication, input)
 		switch {
 		case errors.Is(err, ErrMissing):
@@ -109,7 +141,7 @@ func (s *Store) AdmitApplication(ctx context.Context, i Identity, x Submission) 
 		}
 		_, err = tx.ExecContext(ctx, "INSERT INTO fleet_app_requests(tenant,app,request_id,key_id,period,reserved_tokens,admitted) VALUES(?,?,?,?,?,?,1)",
 			i.Tenant, app.Name, entry.ID, i.keyID, period, reserved)
-		return entry, err
+		return link(entry, err)
 	})
 	if err == nil && entry.State == "failed" && !entry.Replayed {
 		err = &ApplicationRejection{Reason: entry.Failure}

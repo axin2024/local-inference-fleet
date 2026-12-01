@@ -1,0 +1,18 @@
+{
+  "previous_binary": "v4-source (0381266a73943e7af8eb6b57ed7ddb7185156361)",
+  "before_schema": 9,
+  "after_schema": 12,
+  "restore_schema": 12,
+  "backup_sha256": "80ba3d3eb338c427d98562be35a2a234759883db2eaf860fbac13168bdf2a055",
+  "pack": "be3e3a29020573d729cd002dee83ff2041e4b6ee385cbe367643f9ec8395b5c7",
+  "instance": "8044d63e5756816ce5b31ce4ed17269a",
+  "legacy_request": "3202c24cbae186a755bef3a606bb78a3",
+  "managed_request": "525d3632e0930b6289ed7e4efacb6b4a",
+  "charged_tokens": 10,
+  "revoked_key_http": 401,
+  "resumed_reservation": "004b4b9e6c9d7613fa55b5bb0fe0a8ec",
+  "copies_verified": [
+    "source",
+    "restored"
+  ]
+}

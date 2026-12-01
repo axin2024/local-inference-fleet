@@ -67,6 +67,10 @@ func chatEstimate(c Chat) (int, error) {
 }
 
 func (s *Server) infer(w http.ResponseWriter, r *http.Request, i fleet.Identity) {
+	s.inferChat(w, r, i, nil)
+}
+
+func (s *Server) inferChat(w http.ResponseWriter, r *http.Request, i fleet.Identity, claim *fleet.ClassificationClaim) {
 	var chat Chat
 	if err := readJSON(w, r, &chat); err != nil {
 		problem(w, err)
@@ -127,7 +131,11 @@ func (s *Server) infer(w http.ResponseWriter, r *http.Request, i fleet.Identity)
 		submission.ComparisonHash = warehouse.Digest(encoded)
 		if managed {
 			submission.Digest = warehouse.Digest(fmt.Appendf(append(bytes.Clone(body), 0), "%d", limit))
-			entry, err = s.store.AdmitApplication(r.Context(), i, submission)
+			if claim == nil {
+				entry, err = s.store.AdmitApplication(r.Context(), i, submission)
+			} else {
+				entry, err = s.store.AdmitClassification(r.Context(), i, submission, *claim)
+			}
 		} else {
 			entry, err = s.store.AttachReservation(r.Context(), i, reservation, submission)
 		}

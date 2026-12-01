@@ -7,6 +7,7 @@
   <link rel="stylesheet" href="/fleet.css">
   <script defer src="/fleet.js"></script>
   <script defer src="/applications.js"></script>
+  <script defer src="/classification.js"></script>
 </head>
 <body>
   <aside>
@@ -16,6 +17,7 @@
       <button type="button" data-tab="release">发布</button>
       <button type="button" data-tab="inference">推理</button>
       <button type="button" data-tab="applications">应用与密钥</button>
+      <button type="button" data-tab="classification">批量分类</button>
       <button type="button" data-tab="operations">计量</button>
       <button type="button" data-tab="capacity">容量</button>
     </nav>
@@ -28,6 +30,16 @@
     </header>
     <p id="notice" role="status" hidden></p>
     <section id="overview" class="tab" hidden>
+      <details id="class-pool-panel" hidden><summary>新增节点测试池</summary><article>
+        <form id="class-create-pool" class="stack">
+          <label>资源池名称<input id="class-new-pool" required maxlength="63"></label>
+          <label>测试节点<select id="class-node" required></select></label>
+          <label>已测性能画像<select id="class-profile" required></select></label>
+          <label>传输域<input id="class-domain" required value="local"></label>
+          <label>最大上下文 token<input id="class-context" type="number" min="256" max="262144" value="512" required></label>
+          <button>建立测试池</button>
+        </form><p id="class-pool-receipt" role="status"></p>
+      </article></details>
       <div class="summary">
         <div><strong id="online">—</strong><span>在线节点</span></div>
         <div><strong id="ready">—</strong><span>就绪实例</span></div>
@@ -288,6 +300,26 @@
         <div class="scroll" id="timeline-events"></div>
         <button id="timeline-older" type="button" class="secondary" hidden>较早记录</button>
       </article>
+    </section>
+    <section class="tab" id="classification" hidden>
+      <article><h2>分类作业</h2><label>应用密钥<input id="class-key" type="password" autocomplete="off"></label>
+        <form id="class-upload" class="stack">
+          <div class="row"><label>资源池<input id="class-pool" required></label><label>模型包 SHA-256<input id="class-pack" required minlength="64" maxlength="64"></label></div>
+          <div class="row"><label>候选标签（逗号分隔）<input id="class-labels" value="yes,no" required></label><label>每行最大输出 token<input id="class-max" type="number" min="1" max="8192" value="24" required></label></div>
+          <label>导入 JSONL 文件<input id="class-file" type="file" accept=".jsonl,.ndjson,.txt"></label>
+          <label>逐行输入<textarea id="class-input" rows="4" required placeholder='{"key":"ticket-1","input":"需要退货","reference":"售后"}'></textarea></label>
+          <div class="row"><button>预览输入</button><label><input type="checkbox" id="class-valid">仅提交有效行</label><button type="button" id="class-submit" disabled>提交作业</button></div>
+        </form><p id="class-preview" role="status"></p></article>
+      <article><h2>运行与结果</h2><label>作业编号<input id="class-job" maxlength="32"></label>
+        <div class="row"><button id="class-refresh">查看进度</button><button id="class-run">运行作业</button><button id="class-pause">暂停</button><button id="class-resume">恢复</button><button id="class-retry">仅重试失败行</button><button id="class-download">下载当前结果</button></div>
+        <p id="class-progress" role="status">请输入作业编号。</p><div id="class-rows" class="scroll"></div></article>
+      <article><h2>标注抽检</h2><div class="row"><label>冻结样本数<input id="class-sample-size" type="number" min="1" max="1000" value="20"></label><button id="class-freeze">冻结样本</button><button id="class-quality">查看抽检</button></div>
+        <p id="class-score"></p><div id="class-errors" class="scroll"></div></article>
+      <article id="class-policy-panel" hidden><h2>池的在线容量</h2><form id="class-policy" class="row">
+        <label>资源池<input id="class-policy-pool" required></label><label>在线保留槽<input id="class-reserved" type="number" min="0" required value="2"></label>
+        <label>批并发上限<input id="class-concurrency" type="number" min="0" required value="2"></label><label><input id="class-borrow" type="checkbox">在线空闲时允许借用</label><button>保存容量配置</button></form></article>
+      <article id="class-traffic-panel" hidden><h2>本月费用与最近一分钟负载</h2><form class="row" id="class-traffic"><label>应用<input id="class-app" required></label><label>资源池<input id="class-traffic-pool" required></label><button>读取计量</button></form>
+        <p id="class-hardware"></p><div class="scroll" id="class-totals"></div><div class="scroll" id="class-seconds"></div></article>
     </section>
   </main>
 </body>

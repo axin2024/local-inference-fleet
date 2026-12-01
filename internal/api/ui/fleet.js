@@ -936,6 +936,9 @@ async function handle(action) {
 }
 
 function showTab(tab) {
+  byId('class-pool-panel').hidden = identity?.role !== 'admin';
+  byId('class-policy-panel').hidden = identity?.role !== 'admin';
+  byId('class-traffic-panel').hidden = !['admin','operator'].includes(identity?.role);
   if (activeTab === 'applications' && tab !== activeTab) clearIssuedApplicationKey();
   activeTab = tab;
   for (const section of document.querySelectorAll('.tab')) section.hidden = !canView(section.id) || section.id !== tab;
@@ -947,6 +950,7 @@ function showTab(tab) {
 }
 
 function canView(tab) {
+  if (tab === 'classification') return true;
   if (tab === 'inference') return identity?.role === 'application' || identity?.role === 'admin';
   return identity?.role === 'operator' || identity?.role === 'admin';
 }
@@ -984,6 +988,7 @@ function resetSession() {
   lastPlan = undefined;
   legacyPreview = undefined;
   resetApplications();
+  resetClassification();
   byId('cancel').disabled = true;
   for (const id of ['nodes', 'instances', 'packs', 'requests', 'hardware', 'benchmarks', 'timeline-events', 'batch-results', 'result', 'result-meta', 'usage', 'usage-range',
     'usage-ledger', 'usage-ledger-range', 'usage-ledger-detail', 'profile-chart', 'profile-engine', 'profile-device']) {
